@@ -72,6 +72,12 @@ export const DailySpendingProjection: React.FC = () => {
           <p className="text-[10px] font-medium text-zinc-500 dark:text-zinc-400">Compromisos pendientes</p>
           <p className="mt-1 text-sm font-bold text-zinc-900 dark:text-white">−{formatCurrency(plan.pendingExpenses, moneda)}</p>
         </div>
+        {plan.overdueExpenses > 0 && (
+          <div className="rounded-xl bg-rose-50 px-3 py-2.5 dark:bg-rose-950/30">
+            <p className="text-[10px] font-medium text-rose-700 dark:text-rose-300">Vencidos de meses anteriores</p>
+            <p className="mt-1 text-sm font-bold text-rose-700 dark:text-rose-300">−{formatCurrency(plan.overdueExpenses, moneda)}</p>
+          </div>
+        )}
         <div className="rounded-xl bg-zinc-50 px-3 py-2.5 dark:bg-zinc-800/70">
           <p className="text-[10px] font-medium text-zinc-500 dark:text-zinc-400">Reserva de imprevistos</p>
           <p className="mt-1 text-sm font-bold text-zinc-900 dark:text-white">−{formatCurrency(plan.plannedReserves, moneda)}</p>
@@ -93,6 +99,12 @@ export const DailySpendingProjection: React.FC = () => {
         </div>
       )}
 
+      {plan.overdueExpenses > 0 && (
+        <p className="mt-3 text-[11px] leading-4 text-rose-700 dark:text-rose-300">
+          Hay pagos de meses anteriores que siguen pendientes. Revísalos en el calendario de “Presupuestos & Metas” y confirma los que ya hiciste.
+        </p>
+      )}
+
       {shortfall > 0 && (
         <p role="status" className="mt-3 flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-[11px] leading-4 text-rose-800 dark:border-rose-900/50 dark:bg-rose-950/20 dark:text-rose-200">
           <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -107,7 +119,7 @@ export const DailySpendingProjection: React.FC = () => {
       )}
 
       <p className="mt-3 text-[10px] leading-4 text-zinc-400">
-        Es una proyección, no dinero disponible hoy: saldo líquido actual + ingreso previsto aún no recibido − compromisos pendientes − reservas. Los gastos pagados ya deben estar reflejados en los saldos de las cuentas. El saldo líquido excluye el FNA y las tarjetas; el aporte mensual al FNA sí se reserva en esta proyección.
+        Es una proyección, no dinero disponible hoy: saldo líquido actual + ingreso previsto aún no recibido − compromisos pendientes − pagos vencidos − reservas. Los gastos pagados ya deben estar reflejados en los saldos de las cuentas. El saldo líquido excluye el FNA y las tarjetas; el aporte mensual al FNA sí se reserva en esta proyección.
       </p>
     </section>
   );

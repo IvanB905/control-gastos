@@ -3,7 +3,7 @@ import { Bot, LockKeyhole, Send, Sparkles, Wallet, CreditCard, GraduationCap, Li
 import { useFinanceStore } from '../../store/useFinanceStore';
 import { useAppStore } from '../../store/useAppStore';
 import { formatCurrency, MESES, countsTowardAvailableBalance } from '../../lib/utils';
-import { calculateMonthlyPlan, getMonthMovements, isPlannedSavingsReserve, normalizeFinanceText } from '../../lib/financialPlan';
+import { calculateMonthlyPlan, getMonthMovements, normalizeFinanceText } from '../../lib/financialPlan';
 import type { MonthlyPlan } from '../../lib/financialPlan';
 import type { Categoria, Cuenta, MetaAhorro, Movimiento, TipoMoneda } from '../../types';
 
@@ -14,7 +14,8 @@ function answerQuestion(question: string, accounts: Cuenta[], goals: MetaAhorro[
   const monthMovements = getMonthMovements(movements, month, year, currency);
   const income = monthMovements.filter((movement) => movement.tipo === 'ingreso' && movement.estado === 'completado').reduce((sum, movement) => sum + movement.monto, 0);
   const paid = monthMovements.filter((movement) => movement.tipo === 'gasto' && movement.estado === 'completado').reduce((sum, movement) => sum + movement.monto, 0);
-  const pending = monthMovements.filter((movement) => movement.tipo === 'gasto' && movement.estado === 'pendiente' && !isPlannedSavingsReserve(movement, categories)).reduce((sum, movement) => sum + movement.monto, 0);
+  const pending = plan.pendingExpenses;
+  const overdue = plan.overdueExpenses;
   const periodName = `${MESES[month - 1]} ${year}`;
 
   if (/deuda|debo|credito|tarjeta|prestamo/.test(q)) {
@@ -38,18 +39,19 @@ function answerQuestion(question: string, accounts: Cuenta[], goals: MetaAhorro[
   if (/disponible|puedo gastar|me queda|saldo/.test(q)) {
     const liquid = accounts.filter((account) => account.moneda === currency && countsTowardAvailableBalance(account)).reduce((sum, account) => sum + account.saldo_actual, 0);
     const cardBalance = accounts.filter((account) => account.moneda === currency && account.tipo === 'tarjeta_credito' && account.saldo_actual < 0).reduce((sum, account) => sum + Math.abs(account.saldo_actual), 0);
-    return `Para ${periodName}, mi proyección de cierre deja ${formatCurrency(plan.variableMoney, currency)} después de apartar los compromisos y ahorros registrados. El cálculo parte del saldo líquido actual (${formatCurrency(liquid, currency)}), suma el ingreso previsto que aún no aparece en movimientos (${formatCurrency(plan.remainingExpectedIncome, currency)}) y resta facturas pendientes (${formatCurrency(plan.pendingExpenses, currency)}), reserva de imprevistos (${formatCurrency(plan.plannedReserves, currency)}), aporte FNA (${formatCurrency(plan.fnaContribution, currency)}) y ahorro del semestre (${formatCurrency(plan.universityContribution, currency)}). Los gastos ya pagados (${formatCurrency(plan.paidExpenses, currency)}) no se vuelven a restar porque ya afectan el saldo de las cuentas.\n\nLa deuda de tarjeta (${formatCurrency(cardBalance, currency)}) queda aparte; confirma el saldo de Nómina con el extracto para que esta proyección sea confiable.`;
+    return `Para ${periodName}, mi proyección de cierre deja ${formatCurrency(plan.variableMoney, currency)} después de apartar los compromisos y ahorros registrados. El cálculo parte del saldo líquido actual (${formatCurrency(liquid, currency)}), suma el ingreso previsto que aún no aparece en movimientos (${formatCurrency(plan.remainingExpectedIncome, currency)}) y resta facturas pendientes (${formatCurrency(plan.pendingExpenses, currency)}), pagos vencidos de meses anteriores (${formatCurrency(overdue, currency)}), reserva de imprevistos (${formatCurrency(plan.plannedReserves, currency)}), aporte FNA (${formatCurrency(plan.fnaContribution, currency)}) y ahorro del semestre (${formatCurrency(plan.universityContribution, currency)}). Los gastos ya pagados (${formatCurrency(plan.paidExpenses, currency)}) no se vuelven a restar porque ya afectan el saldo de las cuentas.\n\nLa deuda de tarjeta (${formatCurrency(cardBalance, currency)}) queda aparte; confirma el saldo de Nómina con el extracto para que esta proyección sea confiable.`;
   }
 
   if (/resumen|como voy|mes|ingres|gasto/.test(q)) {
     const balance = income - paid;
-    return `Resumen de ${periodName} (${currency}):\nIngresos completados: ${formatCurrency(income, currency)}\nGastos pagados: ${formatCurrency(paid, currency)}\nGastos y pagos de tarjeta pendientes: ${formatCurrency(pending, currency)}\nBalance de movimientos completados: ${formatCurrency(balance, currency)}.\n\nEl balance no resta los pendientes. Revisa también los pagos que aún no hayas registrado.`;
+    return `Resumen de ${periodName} (${currency}):\nIngresos completados: ${formatCurrency(income, currency)}\nGastos pagados: ${formatCurrency(paid, currency)}\nGastos y pagos de tarjeta pendientes: ${formatCurrency(pending, currency)}\n${overdue > 0 ? `Vencidos de meses anteriores: ${formatCurrency(overdue, currency)}\n` : ''}Balance de movimientos completados: ${formatCurrency(balance, currency)}.\n\nEl balance no resta los pendientes. Revisa también los pagos que aún no hayas registrado.`;
   }
 
   if (/recomend|consejo|prioriz|que hago/.test(q)) {
     const universityGoal = goals.find((goal) => goal.moneda === currency && /universidad|semestre/i.test(goal.nombre));
     const remainingGoal = universityGoal ? Math.max(universityGoal.monto_objetivo - universityGoal.monto_actual, 0) : 0;
     const recommendations = [
+      ...(overdue > 0 ? [`Revisa los ${formatCurrency(overdue, currency)} de pagos vencidos de meses anteriores: ponte al día o confirma los que ya hiciste.`] : []),
       pending > 0 ? `Primero separa los ${formatCurrency(pending, currency)} de gastos pendientes que aparecen para ${periodName}.` : `Revisa que todos los próximos pagos de ${periodName} estén registrados antes de decidir cuánto gastar.`,
       universityGoal ? `Para la meta de semestre faltan ${formatCurrency(remainingGoal, currency)}. Si tienes seis meses, aparta cerca de ${formatCurrency(remainingGoal / 6, currency)} al mes.` : 'Define una meta para pagos grandes y divídela por los meses que faltan para la fecha de pago.',
       accounts.some((account) => account.moneda === currency && account.tipo === 'tarjeta_credito' && account.saldo_actual < 0) ? 'Confirma el valor y la fecha límite del extracto de la tarjeta; usa ese dato para planear el pago y evitar contar las compras dos veces.' : 'Mantén un pequeño margen para imprevistos y revisa los gastos variables al cierre del mes.',
@@ -151,6 +153,7 @@ export const AssistantView: React.FC = () => {
             { label: 'Ingresos adicionales recibidos', value: plan.supplementalIncome },
             { label: 'Gastos pagados', value: plan.paidExpenses },
             { label: 'Gastos pendientes', value: plan.pendingExpenses },
+            ...(plan.overdueExpenses > 0 ? [{ label: 'Vencidos de meses anteriores', value: plan.overdueExpenses }] : []),
             { label: 'Reserva de imprevistos', value: plan.plannedReserves },
             { label: 'Aporte mensual FNA', value: plan.fnaContribution },
             { label: 'Ahorro estimado semestre', value: plan.universityContribution },

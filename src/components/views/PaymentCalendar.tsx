@@ -3,7 +3,7 @@ import { AlertTriangle, CalendarDays, CheckCircle2, Clock3, CreditCard, RefreshC
 import { useFinanceStore } from '../../store/useFinanceStore';
 import { formatCurrency, formatDate, countsTowardAvailableBalance } from '../../lib/utils';
 import type { Movimiento } from '../../types';
-import { isPlannedSavingsReserve } from '../../lib/financialPlan';
+import { getOverduePayments, isPlannedSavingsReserve } from '../../lib/financialPlan';
 
 const CARD_PAYMENT_MARKER = '[calendario-pago-tarjeta]';
 const USD_CARD_REMINDER_MARKER = '[recordatorio-pago-tarjeta-usd]';
@@ -30,7 +30,7 @@ function getDueStatus(date: string, today: Date, completed: boolean) {
 }
 
 export const PaymentCalendar: React.FC<{ month: number; year: number }> = ({ month, year }) => {
-  const { cuentas, categorias, movimientos, marcarPagoPendiente, programarPagoTarjeta, programarRecordatorioTarjetaUSD, actualizarFechaRecordatorioTarjetaUSD, marcarRecordatorioTarjetaUSD } = useFinanceStore();
+  const { cuentas, categorias, movimientos, marcarPagoPendiente, marcarPagoYaDescontado, programarPagoTarjeta, programarRecordatorioTarjetaUSD, actualizarFechaRecordatorioTarjetaUSD, marcarRecordatorioTarjetaUSD } = useFinanceStore();
   const [amounts, setAmounts] = useState<Record<string, string>>({});
   const [usdAmounts, setUsdAmounts] = useState<Record<string, string>>({});
   const [sources, setSources] = useState<Record<string, string>>({});
@@ -48,6 +48,11 @@ export const PaymentCalendar: React.FC<{ month: number; year: number }> = ({ mon
       movement.tipo === 'gasto' || (movement.tipo === 'transferencia' && (movement.notas?.startsWith(CARD_PAYMENT_MARKER) || movement.notas?.startsWith(USD_CARD_REMINDER_MARKER)))
     ) && !isPlannedSavingsReserve(movement, categorias))
     .sort((a, b) => a.fecha.localeCompare(b.fecha) || a.descripcion.localeCompare(b.descripcion)), [categorias, movimientos, start, end]);
+
+  const overdue = useMemo(() => getOverduePayments(movimientos, categorias, month, year), [categorias, movimientos, month, year]);
+  const overdueIds = new Set(overdue.map((movement) => movement.id));
+  // Kept apart from items, which also decides whether a card is already scheduled this month.
+  const listed = [...overdue, ...items.filter((movement) => !overdueIds.has(movement.id))];
 
   const oldMinimumFor = (cardId: string) => {
     const card = cuentas.find((account) => account.id === cardId);
@@ -104,6 +109,14 @@ export const PaymentCalendar: React.FC<{ month: number; year: number }> = ({ mon
     setBusyId(movement.id);
     setError(null);
     try { await marcarPagoPendiente(movement.id); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : 'No se pudo confirmar el pago.'); }
+    finally { setBusyId(null); }
+  };
+
+  const handleAlreadyDebited = async (movement: Movimiento) => {
+    setBusyId(movement.id);
+    setError(null);
+    try { await marcarPagoYaDescontado(movement.id); }
     catch (reason) { setError(reason instanceof Error ? reason.message : 'No se pudo confirmar el pago.'); }
     finally { setBusyId(null); }
   };
@@ -232,8 +245,12 @@ export const PaymentCalendar: React.FC<{ month: number; year: number }> = ({ mon
         </div>;
       })}
 
-      {items.length === 0 ? <p className="rounded-xl border border-dashed border-zinc-200 dark:border-zinc-700 px-4 py-8 text-center text-xs text-zinc-500">No hay pagos registrados para este mes. El pago COP se agenda como transferencia y el mínimo USD queda como recordatorio separado.</p> : <div className="divide-y divide-zinc-100 dark:divide-zinc-800">
-        {items.map((movement) => {
+      {overdue.length > 0 && <p className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs leading-5 text-rose-800 dark:border-rose-900 dark:bg-rose-950/30 dark:text-rose-200">
+        {overdue.length === 1 ? 'Hay 1 pago vencido' : `Hay ${overdue.length} pagos vencidos`} de meses anteriores. Usa “Marcar pagado” si el dinero sale ahora de la cuenta, o “Ya descontado” si el saldo actual ya refleja ese pago.
+      </p>}
+
+      {listed.length === 0 ? <p className="rounded-xl border border-dashed border-zinc-200 dark:border-zinc-700 px-4 py-8 text-center text-xs text-zinc-500">No hay pagos registrados para este mes. El pago COP se agenda como transferencia y el mínimo USD queda como recordatorio separado.</p> : <div className="divide-y divide-zinc-100 dark:divide-zinc-800">
+        {listed.map((movement) => {
           const status = getDueStatus(movement.fecha, today, movement.estado === 'completado');
           const StatusIcon = status.Icon;
           const destination = movement.tipo === 'transferencia' ? cuentas.find((account) => account.id === getDestinationId(movement.notas)) : undefined;
@@ -254,7 +271,10 @@ export const PaymentCalendar: React.FC<{ month: number; year: number }> = ({ mon
               <span className={`inline-flex items-center gap-1 rounded-full px-2 py-1 text-[10px] font-semibold whitespace-nowrap ${status.className}`}><StatusIcon className="w-3 h-3" />{status.label}</span>
               {movement.estado === 'pendiente' && (isUSDReminder
                 ? <button type="button" onClick={() => void handleDismissUSDReminder(movement)} disabled={busyId === movement.id} className="rounded-lg border border-blue-200 dark:border-blue-900 px-2.5 py-1.5 text-[10px] font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950/40 disabled:opacity-50">{busyId === movement.id ? 'Guardando…' : 'Marcar atendido'}</button>
-                : <button type="button" onClick={() => void handleMarkPaid(movement)} disabled={busyId === movement.id} className="rounded-lg border border-emerald-200 dark:border-emerald-900 px-2.5 py-1.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 disabled:opacity-50">{busyId === movement.id ? 'Guardando…' : 'Marcar pagado'}</button>)}
+                : <span className="flex flex-wrap justify-end gap-2">
+                  {overdueIds.has(movement.id) && <button type="button" onClick={() => void handleAlreadyDebited(movement)} disabled={busyId === movement.id} className="rounded-lg border border-zinc-200 dark:border-zinc-700 px-2.5 py-1.5 text-[10px] font-semibold text-zinc-700 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800 disabled:opacity-50">Ya descontado</button>}
+                  <button type="button" onClick={() => void handleMarkPaid(movement)} disabled={busyId === movement.id} className="rounded-lg border border-emerald-200 dark:border-emerald-900 px-2.5 py-1.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 disabled:opacity-50">{busyId === movement.id ? 'Guardando…' : 'Marcar pagado'}</button>
+                </span>)}
             </div>
           </article>;
         })}

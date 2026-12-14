@@ -1,0 +1,112 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const ANA = '00000000-0000-4000-8000-00000000000a';
+const LUIS = '00000000-0000-4000-8000-00000000000b';
+const KEY = 'fintech_data_v2';
+
+const fake = vi.hoisted(() => {
+  type Row = Record<string, any>;
+  const tables: Record<string, Row[]> = {};
+  const control: { userId: string | null; beforeMovements: null | (() => void); signOutError: Error | null } = { userId: null, beforeMovements: null, signOutError: null };
+  const storage = new Map<string, string>();
+  const query = (table: string) => {
+    const filters: ((row: Row) => boolean)[] = [];
+    let inserted: Row[] | null = null;
+    const builder: any = {
+      select: () => builder, order: () => builder, limit: () => builder,
+      eq: (key: string, value: unknown) => { filters.push((row) => row[key] === value); return builder; },
+      insert: (rows: Row[]) => { inserted = rows; return builder; },
+      then: (resolve: (value: unknown) => void) => {
+        if (table === 'movimientos') control.beforeMovements?.();
+        if (inserted) (tables[table] ||= []).push(...inserted);
+        resolve({ data: inserted || (tables[table] || []).filter((row) => filters.every((filter) => filter(row))), error: null });
+      },
+    };
+    return builder;
+  };
+  const supabase = {
+    from: query,
+    auth: {
+      getSession: async () => ({ data: { session: control.userId ? { user: { id: control.userId } } : null } }),
+      signOut: async () => {
+        if (!control.signOutError) control.userId = null;
+        return { error: control.signOutError };
+      },
+    },
+  };
+  return { tables, control, storage, supabase };
+});
+
+vi.mock('../lib/supabase', () => ({ supabase: fake.supabase }));
+vi.stubGlobal('localStorage', {
+  getItem: (key: string) => fake.storage.get(key) ?? null,
+  setItem: (key: string, value: string) => { fake.storage.set(key, value); },
+  removeItem: (key: string) => { fake.storage.delete(key); },
+});
+const alert = vi.fn();
+vi.stubGlobal('window', { alert });
+
+const { useFinanceStore } = await import('./useFinanceStore');
+const { useAuthStore } = await import('./useAuthStore');
+const load = () => useFinanceStore.getState().cargarDatos();
+const saved = () => JSON.parse(fake.storage.get(KEY) || 'null');
+const goal = (user_id: string, nombre: string) => ({ id: nombre, user_id, nombre, monto_objetivo: 100, monto_actual: 10, moneda: 'COP' });
+
+beforeEach(async () => {
+  fake.control.userId = null;
+  fake.control.beforeMovements = null;
+  fake.control.signOutError = null;
+  await load();
+  fake.storage.clear();
+  alert.mockClear();
+  fake.tables.cuentas = [ANA, LUIS].map((user_id) => ({ id: `cuenta-${user_id}`, user_id, nombre: 'Banco', tipo: 'banco', moneda: 'COP', saldo_actual: 1 }));
+  fake.tables.movimientos = [];
+  fake.tables.metas_ahorro = [goal(ANA, 'Viaje de Ana')];
+});
+
+describe('datos guardados en el navegador', () => {
+  it('se borran al cerrar sesión', async () => {
+    fake.control.userId = ANA;
+    await load();
+    expect(saved().userId).toBe(ANA);
+    await useAuthStore.getState().signOut();
+    await load();
+    expect(saved()).toBeNull();
+    expect(useFinanceStore.getState().cuentas).toEqual([]);
+  });
+
+  it('otra cuenta no hereda las metas del usuario anterior, aunque este no cerrara sesión', async () => {
+    // Snapshot saved by a previous version, without an explicit owner.
+    fake.storage.set(KEY, JSON.stringify({ cuentas: fake.tables.cuentas.slice(0, 1), metasAhorro: [goal(ANA, 'Viaje de Ana')] }));
+    fake.control.userId = LUIS;
+    await load();
+    expect(fake.tables.metas_ahorro.filter((item) => item.user_id === LUIS)).toEqual([]);
+    expect(useFinanceStore.getState().metasAhorro).toEqual([]);
+    expect(saved().userId).toBe(LUIS);
+  });
+
+  it('conserva, solo para su dueño, las metas que aún no estaban en la nube', async () => {
+    fake.storage.set(KEY, JSON.stringify({ userId: ANA, cuentas: [{ user_id: ANA }], metasAhorro: [goal(ANA, 'Sin migrar')] }));
+    await load();
+    expect(Object.keys(saved())).toEqual(['userId', 'metasAhorro']);
+    fake.control.userId = ANA;
+    await load();
+    expect(useFinanceStore.getState().metasAhorro.map((item) => item.nombre)).toEqual(['Viaje de Ana', 'Sin migrar']);
+  });
+
+  it('una carga en curso no vuelve a guardar los datos después de cerrar sesión', async () => {
+    fake.control.userId = ANA;
+    fake.control.beforeMovements = () => { fake.control.userId = null; };
+    await load();
+    expect(saved()).toBeNull();
+    expect(useFinanceStore.getState().cuentas).toEqual([]);
+  });
+
+  it('si no se puede cerrar la sesión, lo avisa y no finge que se cerró', async () => {
+    useAuthStore.setState({ user: { id: ANA } as any });
+    fake.control.signOutError = new Error('sin conexión');
+    await useAuthStore.getState().signOut();
+    expect(alert).toHaveBeenCalledOnce();
+    expect(useAuthStore.getState().user?.id).toBe(ANA);
+  });
+});

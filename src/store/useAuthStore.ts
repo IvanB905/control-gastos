@@ -124,7 +124,13 @@ export const useAuthStore = create<AuthState>((set) => ({
   },
 
   signOut: async () => {
-    await supabase.auth.signOut();
+    // Without a connection Supabase keeps the session open: saying it was closed
+    // would leave the account accessible after reloading.
+    const { error } = await supabase.auth.signOut();
+    if (error) {
+      window.alert('No se pudo cerrar la sesión. Revisa tu conexión e inténtalo de nuevo.');
+      return;
+    }
     set({ user: null, session: null });
   },
 }));

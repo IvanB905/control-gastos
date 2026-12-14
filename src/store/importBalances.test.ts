@@ -152,6 +152,26 @@ describe.each([['con trigger de saldos', true], ['sin trigger de saldos', false]
   });
 });
 
+describe.each([['con trigger de saldos', true], ['sin trigger de saldos', false]])('pagos vencidos %s', (_name, trigger) => {
+  beforeEach(() => {
+    fake.control.trigger = trigger;
+    seed([row('2026-10-15', '', { id: 'vencido', estado: 'pendiente', notas: '' })]);
+  });
+
+  it('"Ya descontado" lo completa sin tocar el saldo, ni al eliminarlo después', async () => {
+    await store().marcarPagoYaDescontado('vencido');
+    expect(store().movimientos[0].estado).toBe('completado');
+    expectBalance(1000);
+    await store().eliminarMovimiento('vencido');
+    expectBalance(1000);
+  });
+
+  it('"Marcar pagado" lo descuenta una vez', async () => {
+    await store().marcarPagoPendiente('vencido');
+    expectBalance(900);
+  });
+});
+
 describe('datos importados antes de la corrección', () => {
   it('no vuelve a descontar un gasto que el trigger ya aplicó', async () => {
     fake.control.trigger = true;
@@ -166,5 +186,46 @@ describe('datos importados antes de la corrección', () => {
     await store().importarMovimientos([row('2026-12-05', 'a3-1')], { actualizarSaldos: true });
     await store().eliminarMovimiento(store().movimientos[0].id);
     expectBalance(1000);
+  });
+});
+
+describe.each([['con trigger de saldos', true], ['sin trigger de saldos', false]])('servicio en otra cuenta o moneda %s', (_name, trigger) => {
+  const charge = () => row('2026-12-05', 'b1-1', { descripcion: 'COMPRA INTL OPENCODE', monto: 100 });
+  const withSecondAccount = (moneda: string, plan: Record<string, unknown>) => {
+    fake.control.trigger = trigger;
+    seed([row('2026-12-04', '', { id: 'plan', estado: 'pendiente', descripcion: 'OpenCode', notas: '', cuenta_id: 'otra', moneda, ...plan })]);
+    const other = { id: 'otra', user_id: 'u', nombre: 'Otra', tipo: 'banco', saldo_actual: 50, moneda, saldo_fecha: '2026-11-30' };
+    fake.db.cuentas.push({ ...other });
+    useFinanceStore.setState({ cuentas: [...store().cuentas, { ...other }] as any });
+  };
+
+  it('un plan en USD pagado en COP no toca la cuenta en USD', async () => {
+    withSecondAccount('USD', { monto: 10 });
+    await store().importarMovimientos([charge()], { actualizarSaldos: true });
+    expect((await store().reconciliarPagosImportados()).pagosConciliados).toBe(1);
+    expectBalance(900);
+    expectBalance(50, 'otra');
+    expect((await store().reconciliarSaldosImportados()).movimientosAplicados).toBe(0);
+    await store().actualizarSaldoCuenta('otra', 60, '2026-12-01');
+    expect((await store().reconciliarSaldosImportados()).movimientosAplicados).toBe(0);
+    await store().eliminarMovimiento('plan');
+    expectBalance(60, 'otra');
+  });
+
+  it('un plan en la misma moneda pero otra cuenta descuenta solo la que pagó', async () => {
+    withSecondAccount('COP', { monto: 100 });
+    await store().importarMovimientos([charge()], { actualizarSaldos: true });
+    expect((await store().reconciliarPagosImportados()).pagosConciliados).toBe(1);
+    expectBalance(900);
+    expectBalance(50, 'otra');
+  });
+
+  it('si falla la vinculación en USD, el compromiso vuelve a quedar pendiente y el saldo igual', async () => {
+    withSecondAccount('USD', { monto: 10 });
+    await store().importarMovimientos([charge()], { actualizarSaldos: true });
+    fake.control.failAccountUpdates = 1;
+    await expect(store().reconciliarPagosImportados()).rejects.toThrow();
+    expect(fake.db.movimientos.find((item) => item.id === 'plan')?.estado).toBe('pendiente');
+    expectBalance(50, 'otra');
   });
 });

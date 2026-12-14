@@ -3,7 +3,7 @@ import type { Cuenta, Categoria, Movimiento, Presupuesto, MetaAhorro, ResumenMen
 import { supabase } from '../lib/supabase';
 import { countsTowardAvailableBalance } from '../lib/utils';
 import { importMarker } from '../lib/bankCsv';
-import { comesFromImport, isUnapplied, movementBalanceDelta, needsBalanceUpdate, roundMoney, withUnapplied, withoutUnapplied } from '../lib/importBalance';
+import { comesFromImport, isUnapplied, movementBalanceDelta, needsBalanceUpdate, roundMoney, withPaidElsewhere, withUnapplied, withoutUnapplied } from '../lib/importBalance';
 
 const DEFAULT_CATEGORIAS: Categoria[] = [
   { id: 'cat1', user_id: 'user1', nombre: 'Mercado & Supermercado', tipo: 'gasto', icono: 'Utensils', color: '#EF4444' },
@@ -39,6 +39,7 @@ interface FinanceState {
   programarRecordatorioTarjetaUSD: (datos: { cuentaId: string; monto: number; fecha: string; descripcion: string }) => Promise<void>;
   actualizarFechaRecordatorioTarjetaUSD: (id: string, fecha: string) => Promise<void>;
   marcarPagoPendiente: (id: string) => Promise<void>;
+  marcarPagoYaDescontado: (id: string) => Promise<void>;
   marcarRecordatorioTarjetaUSD: (id: string) => Promise<void>;
   registrarMovimientoNotificacion: (movimiento: Omit<Movimiento, 'id' | 'created_at'>, notificationId: string, transfer?: { flow: 'entrada' | 'salida'; counterpartId?: string }) => Promise<void>;
   importarMovimientos: (movimientos: Omit<Movimiento, 'id' | 'created_at'>[], opciones?: { actualizarSaldos?: boolean }) => Promise<void>;
@@ -89,13 +90,40 @@ const loadSavedData = () => {
   return null;
 };
 
+// Rows saved before the snapshot had an owner still carry the Supabase user id.
+const snapshotOwner = (snapshot: any): string | null => {
+  if (typeof snapshot?.userId === 'string') return snapshot.userId;
+  const rows = [snapshot?.cuentas, snapshot?.movimientos, snapshot?.categorias, snapshot?.metasAhorro].flatMap((list) => Array.isArray(list) ? list : []);
+  return rows.map((row) => row?.user_id).find((id) => typeof id === 'string' && /^[0-9a-f-]{36}$/i.test(id)) || null;
+};
+
 const savedLocalData = loadSavedData();
+// Whose data is in memory and in this browser.
+let dataOwnerId = snapshotOwner(savedLocalData);
+
+/**
+ * Removes the signed-out user's data from this browser. The cloud keeps
+ * everything except goals never migrated to it: those stay, tagged with their
+ * owner, so that no other account can read or inherit them.
+ */
+const clearLocalData = () => {
+  try {
+    const snapshot = loadSavedData();
+    const owner = snapshotOwner(snapshot);
+    if (!owner) return;
+    const goals = Array.isArray(snapshot.metasAhorro) ? snapshot.metasAhorro : [];
+    if (goals.length && localStorage.getItem(savingsGoalsMigrationKey(owner)) !== '1') {
+      localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify({ userId: owner, metasAhorro: goals }));
+    } else localStorage.removeItem(LOCAL_STORAGE_KEY);
+  } catch (e) {}
+};
 
 const persistLocally = (state: FinanceState) => {
   try {
     localStorage.setItem(
       LOCAL_STORAGE_KEY,
       JSON.stringify({
+        userId: dataOwnerId,
         cuentas: state.cuentas,
         categorias: state.categorias,
         movimientos: state.movimientos,
@@ -497,6 +525,8 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     try {
       const { data: { session } } = await supabase.auth.getSession();
       if (!session) {
+        clearLocalData();
+        dataOwnerId = null;
         set({ cuentas: [], categorias: [], movimientos: [], presupuestos: [], metasAhorro: [] });
         get().calcularResumenes();
         set({ isLoading: false });
@@ -504,8 +534,19 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       }
 
       const userId = session.user.id;
+      if (dataOwnerId && dataOwnerId !== userId) {
+        set({ cuentas: [], categorias: [], movimientos: [], presupuestos: [], metasAhorro: [] });
+      }
+      dataOwnerId = userId;
+      // The session may close or change while the requests are in flight.
+      const sessionChanged = async () => {
+        const { data } = await supabase.auth.getSession();
+        return data.session?.user.id !== userId;
+      };
 
-      const localSnapshot = loadSavedData();
+      const savedSnapshot = loadSavedData();
+      const savedOwner = snapshotOwner(savedSnapshot);
+      const localSnapshot = savedOwner && savedOwner !== userId ? null : savedSnapshot;
       const localGoals = Array.isArray(localSnapshot?.metasAhorro) ? localSnapshot.metasAhorro as MetaAhorro[] : [];
       const goalSync = await loadAndMigrateSavingsGoals(userId, localGoals);
       const localDataNeedsSync = Boolean(localSnapshot && (
@@ -532,13 +573,13 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
           .some((rows) => (rows?.length || 0) > 0);
 
         if (!cloudProfileHasData) {
-          const local = get();
           const synced = await syncLocalDataToCloud(userId, {
-            cuentas: local.cuentas,
-            categorias: local.categorias,
-            movimientos: local.movimientos,
-            presupuestos: local.presupuestos,
+            cuentas: localSnapshot.cuentas || [],
+            categorias: localSnapshot.categorias || [],
+            movimientos: localSnapshot.movimientos || [],
+            presupuestos: localSnapshot.presupuestos || [],
           });
+          if (await sessionChanged()) return;
           set({
             ...synced,
             metasAhorro: goalSync.metasAhorro,
@@ -560,6 +601,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
 
       const queryError = [resCuentas.error, resCategorias.error, resMovimientos.error, resPresupuestos.error].find(Boolean);
       if (queryError) throw queryError;
+      if (await sessionChanged()) return;
       set({
         cuentas: resCuentas.data || [],
         categorias: resCategorias.data || [],
@@ -801,6 +843,35 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         const update = accountUpdates.find((candidate) => candidate.account.id === account.id);
         return update ? { ...account, saldo_actual: update.balance } : account;
       }),
+    }));
+    persistLocally(get());
+    get().calcularResumenes();
+  },
+
+  // Completes a payment the account balance already reflects, without debiting it again.
+  marcarPagoYaDescontado: async (id) => {
+    const movement = get().movimientos.find((item) => item.id === id);
+    if (!movement || movement.estado !== 'pendiente') throw new Error('Este pago ya no está pendiente. Actualiza la vista y vuelve a revisar.');
+    const { data: { session } } = await supabase.auth.getSession();
+    if (!session) throw new Error('Inicia sesión para confirmar este pago.');
+
+    const balances = await readBalances([movement.cuenta_id], session.user.id);
+    const { data, error } = await supabase.from('movimientos')
+      .update({ estado: 'completado', notas: withUnapplied(movement.notas) })
+      .eq('id', id)
+      .eq('user_id', session.user.id)
+      .eq('estado', 'pendiente')
+      .select('*')
+      .maybeSingle();
+    if (error) throw error;
+    if (!data) throw new Error('El pago cambió en otra sesión. Actualiza los datos e inténtalo de nuevo.');
+
+    let balanceError = false;
+    try { await writeBalances(balances, session.user.id); } catch { balanceError = true; }
+    set((state) => ({
+      movimientos: state.movimientos.map((item) => item.id === id ? data as Movimiento : item),
+      cuentas: state.cuentas.map((cuenta) => ({ ...cuenta, ...balances.find((item) => item.id === cuenta.id) })),
+      syncError: balanceError ? 'El pago se confirmó, pero no se pudo verificar el saldo de la cuenta. Recarga los datos y revísalo.' : null,
     }));
     persistLocally(get());
     get().calcularResumenes();
@@ -1187,6 +1258,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       const plan = plans[0];
       const sameCurrency = plan.moneda === actual.moneda;
       const previousPlan = {
+        cuenta_id: plan.cuenta_id,
         monto: plan.monto,
         fecha: plan.fecha,
         descripcion: plan.descripcion,
@@ -1195,9 +1267,11 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         estado: plan.estado,
       };
       const basePlanNotes = [plan.notas, reconciliationNote(actual.id)].filter(Boolean).join(' ');
-      const planNotes = sameCurrency ? inheritUnapplied(basePlanNotes, actual.notas) : basePlanNotes;
+      const planNotes = sameCurrency ? inheritUnapplied(basePlanNotes, actual.notas) : withPaidElsewhere(basePlanNotes);
       const planUpdate = sameCurrency
         ? {
+            // The debit belongs to the account that actually paid.
+            cuenta_id: actual.cuenta_id,
             monto: actual.monto,
             fecha: actual.fecha,
             descripcion: `${isOpenCode ? 'OpenCode' : 'Plan WOM'} · ${actual.descripcion}`,
@@ -1211,6 +1285,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
             notas: planNotes,
             estado: 'completado' as const,
           };
+      const planBalances = sameCurrency ? [] : await readBalances([plan.cuenta_id], session.user.id);
       const { data: updatedPlan, error: planError } = await supabase.from('movimientos')
         .update(planUpdate)
         .eq('id', plan.id)
@@ -1246,27 +1321,36 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
               : movement
         ) }));
       } else {
-        const actualNotes = [actual.notas, linkedPaidPlanMarker(plan.id)].filter(Boolean).join(' ');
-        const { data: updatedActual, error: actualError } = await supabase.from('movimientos')
-          .update({ notas: actualNotes })
-          .eq('id', actual.id)
-          .eq('user_id', session.user.id)
-          .select('*')
-          .maybeSingle();
-        if (actualError || !updatedActual) {
-          const { error: rollbackError } = await supabase.from('movimientos')
-            .update(previousPlan)
-            .eq('id', plan.id)
+        let updatedActual: Movimiento;
+        try {
+          await writeBalances(planBalances, session.user.id);
+          const { data, error } = await supabase.from('movimientos')
+            .update({ notas: [actual.notas, linkedPaidPlanMarker(plan.id)].filter(Boolean).join(' ') })
+            .eq('id', actual.id)
             .eq('user_id', session.user.id)
-            .eq('estado', 'completado');
-          if (rollbackError) set({ syncError: 'La conciliación de OpenCode quedó incompleta. Recarga los movimientos y revisa el compromiso.' });
-          throw new Error(rollbackError
+            .select('*')
+            .maybeSingle();
+          if (error || !data) throw error || new Error('El débito importado cambió en otra sesión.');
+          updatedActual = data as Movimiento;
+        } catch {
+          let rollbackFailed = false;
+          try {
+            const { error } = await supabase.from('movimientos')
+              .update(previousPlan)
+              .eq('id', plan.id)
+              .eq('user_id', session.user.id)
+              .eq('estado', 'completado');
+            if (error) throw error;
+            await writeBalances(planBalances, session.user.id);
+          } catch { rollbackFailed = true; }
+          if (rollbackFailed) set({ syncError: 'La conciliación de OpenCode quedó incompleta. Recarga los movimientos y revisa el compromiso.' });
+          throw new Error(rollbackFailed
             ? 'No se pudo completar ni revertir el vínculo de OpenCode. Recarga los movimientos.'
             : 'No se pudo vincular el débito de OpenCode; se revirtió el compromiso.');
         }
         set((state) => ({ movimientos: state.movimientos.map((movement) =>
           movement.id === plan.id ? updatedPlan as Movimiento
-            : movement.id === actual.id ? updatedActual as Movimiento
+            : movement.id === actual.id ? updatedActual
               : movement
         ) }));
       }

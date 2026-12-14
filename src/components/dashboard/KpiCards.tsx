@@ -3,7 +3,7 @@ import { TrendingUp, ArrowDownLeft, ArrowUpRight, Clock3 } from 'lucide-react';
 import { useFinanceStore } from '../../store/useFinanceStore';
 import { useAppStore } from '../../store/useAppStore';
 import { formatCurrency } from '../../lib/utils';
-import { isPlannedSavingsReserve } from '../../lib/financialPlan';
+import { getOverduePayments, isPlannedSavingsReserve } from '../../lib/financialPlan';
 
 const CARD_PAYMENT_MARKER = '[calendario-pago-tarjeta]';
 const USD_CARD_REMINDER_MARKER = '[recordatorio-pago-tarjeta-usd]';
@@ -28,6 +28,9 @@ export const KpiCards: React.FC = () => {
     if (movimiento.tipo === 'gasto' && movimiento.estado === 'pendiente' && !isPlannedSavingsReserve(movimiento, categorias)) totals.gastos_pendientes += movimiento.monto;
     return totals;
   }, { total_ingresos: 0, total_gastos: 0, gastos_pendientes: 0 });
+  const vencidos = getOverduePayments(movimientos, categorias, selectedMonth, selectedYear)
+    .filter((movimiento) => movimiento.moneda === moneda)
+    .reduce((total, movimiento) => total + movimiento.monto, 0);
   const balance = resumen.total_ingresos - resumen.total_gastos;
 
   const cards = [
@@ -57,8 +60,8 @@ export const KpiCards: React.FC = () => {
     },
     {
       title: 'Por Pagar (Pendientes)',
-      amount: resumen.gastos_pendientes,
-      subtitle: `Compromisos a saldar (${moneda})`,
+      amount: resumen.gastos_pendientes + vencidos,
+      subtitle: vencidos > 0 ? `Incluye ${formatCurrency(vencidos, moneda)} vencidos` : `Compromisos a saldar (${moneda})`,
       icon: Clock3,
       color: 'text-amber-600 dark:text-amber-400',
       bgIcon: 'bg-amber-50 dark:bg-amber-950/40 border-amber-200/50 dark:border-amber-800/40',
