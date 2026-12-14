@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS public.cuentas (
     tipo VARCHAR(30) NOT NULL DEFAULT 'efectivo' CHECK (tipo IN ('efectivo', 'banco', 'nequi_daviplata', 'tarjeta_credito', 'credito_libre_inversion', 'ahorro', 'otro')),
     saldo_inicial NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
     saldo_actual NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    moneda VARCHAR(3) NOT NULL DEFAULT 'COP' CHECK (moneda IN ('COP', 'USD')),
     limite_credito NUMERIC(12, 2),
     ingreso_mensual_estimado NUMERIC(12, 2),
     aporte_mensual NUMERIC(12, 2),
@@ -99,10 +100,11 @@ CREATE TABLE IF NOT EXISTS public.presupuestos (
     user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
     categoria_id UUID NOT NULL REFERENCES public.categorias(id) ON DELETE CASCADE,
     monto_limite NUMERIC(12, 2) NOT NULL CHECK (monto_limite > 0),
+    moneda VARCHAR(3) NOT NULL DEFAULT 'COP' CHECK (moneda IN ('COP', 'USD')),
     mes INT NOT NULL CHECK (mes BETWEEN 1 AND 12),
     anio INT NOT NULL CHECK (anio >= 2020),
     created_at TIMESTAMPTZ DEFAULT TIMEZONE('utc'::text, NOW()) NOT NULL,
-    CONSTRAINT uq_presupuesto_categoria_periodo UNIQUE(user_id, categoria_id, mes, anio)
+    CONSTRAINT uq_presupuesto_categoria_moneda_periodo UNIQUE(user_id, categoria_id, moneda, mes, anio)
 );
 
 ALTER TABLE public.presupuestos ENABLE ROW LEVEL SECURITY;
@@ -150,6 +152,7 @@ CREATE TABLE IF NOT EXISTS public.movimientos (
     categoria_id UUID REFERENCES public.categorias(id) ON DELETE SET NULL,
     tipo VARCHAR(15) NOT NULL CHECK (tipo IN ('gasto', 'ingreso', 'transferencia')),
     monto NUMERIC(12, 2) NOT NULL CHECK (monto > 0),
+    moneda VARCHAR(3) NOT NULL DEFAULT 'COP' CHECK (moneda IN ('COP', 'USD')),
     fecha DATE NOT NULL DEFAULT CURRENT_DATE,
     descripcion VARCHAR(255) NOT NULL,
     estado VARCHAR(15) NOT NULL DEFAULT 'completado' CHECK (estado IN ('completado', 'pendiente')),
@@ -171,6 +174,16 @@ CREATE POLICY "Gestión de movimientos propios"
     ON public.movimientos FOR ALL 
     USING (auth.uid() = user_id)
     WITH CHECK (auth.uid() = user_id);
+
+-- El trigger de saldos ajusta la cuenta del movimiento: debe ser del mismo usuario.
+CREATE POLICY "Cuenta propia al crear movimientos"
+    ON public.movimientos AS RESTRICTIVE FOR INSERT
+    WITH CHECK (EXISTS (SELECT 1 FROM public.cuentas c WHERE c.id = cuenta_id AND c.user_id = auth.uid()));
+
+CREATE POLICY "Cuenta propia al editar movimientos"
+    ON public.movimientos AS RESTRICTIVE FOR UPDATE
+    USING (TRUE)
+    WITH CHECK (EXISTS (SELECT 1 FROM public.cuentas c WHERE c.id = cuenta_id AND c.user_id = auth.uid()));
 
 -- ==============================================================================
 -- 8. TRIGGER: Inicialización automática de Usuario (Perfil + Cuentas + Categorías)
@@ -273,7 +286,7 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.aplicar_transferencia_notificada(UUID, UUID, NUMERIC, DATE, TEXT, NUMERIC) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.aplicar_transferencia_notificada(UUID, UUID, NUMERIC, DATE, TEXT, NUMERIC) FROM PUBLIC, anon, authenticated;
 
 CREATE OR REPLACE FUNCTION public.actualizar_saldo_cuenta()
 RETURNS TRIGGER AS $$
@@ -467,32 +480,3 @@ DROP TRIGGER IF EXISTS trigger_actualizar_saldo ON public.movimientos;
 CREATE TRIGGER trigger_actualizar_saldo
     AFTER INSERT OR UPDATE OR DELETE ON public.movimientos
     FOR EACH ROW EXECUTE FUNCTION public.actualizar_saldo_cuenta();
-
--- ==============================================================================
--- 10. FUNCIÓN RPC: Resumen Mensual (Ingresos, Gastos, Balance y Presupuestos)
--- ==============================================================================
-CREATE OR REPLACE FUNCTION public.obtener_resumen_mensual(
-    p_user_id UUID,
-    p_anio INT,
-    p_mes INT
-)
-RETURNS TABLE (
-    total_ingresos NUMERIC,
-    total_gastos NUMERIC,
-    balance NUMERIC,
-    gastos_pendientes NUMERIC
-) AS $$
-BEGIN
-    RETURN QUERY
-    SELECT 
-        COALESCE(SUM(CASE WHEN tipo = 'ingreso' AND estado = 'completado' THEN monto ELSE 0 END), 0)::NUMERIC AS total_ingresos,
-        COALESCE(SUM(CASE WHEN tipo = 'gasto' AND estado = 'completado' THEN monto ELSE 0 END), 0)::NUMERIC AS total_gastos,
-        (COALESCE(SUM(CASE WHEN tipo = 'ingreso' AND estado = 'completado' THEN monto ELSE 0 END), 0) -
-         COALESCE(SUM(CASE WHEN tipo = 'gasto' AND estado = 'completado' THEN monto ELSE 0 END), 0))::NUMERIC AS balance,
-        COALESCE(SUM(CASE WHEN tipo = 'gasto' AND estado = 'pendiente' THEN monto ELSE 0 END), 0)::NUMERIC AS gastos_pendientes
-    FROM public.movimientos
-    WHERE user_id = p_user_id
-      AND EXTRACT(YEAR FROM fecha) = p_anio
-      AND EXTRACT(MONTH FROM fecha) = p_mes;
-END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;

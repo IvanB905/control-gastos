@@ -61,7 +61,7 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.aplicar_transferencia_notificada(UUID, UUID, NUMERIC, DATE, TEXT, NUMERIC) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.aplicar_transferencia_notificada(UUID, UUID, NUMERIC, DATE, TEXT, NUMERIC) FROM PUBLIC, anon, authenticated;
 
 CREATE OR REPLACE FUNCTION public.actualizar_saldo_cuenta()
 RETURNS TRIGGER AS $$

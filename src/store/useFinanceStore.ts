@@ -70,6 +70,7 @@ interface FinanceState {
 const LOCAL_STORAGE_KEY = 'fintech_data_v2';
 const CARD_PAYMENT_MARKER = '[calendario-pago-tarjeta]';
 const USD_CARD_REMINDER_MARKER = '[recordatorio-pago-tarjeta-usd]';
+const budgetConflictMessage = 'Ya hay un presupuesto para esta categoría y este mes. Si está en otra moneda, falta aplicar en Supabase la actualización 20261214_budget_currency_and_security.sql.';
 const reconciledImportMarker = (movementId: string) => `[conciliado-a-plan:${movementId}]`;
 const reconciliationNote = (movementId: string) => `[conciliado-import:${movementId}]`;
 const linkedPaidPlanMarker = (movementId: string) => `[pago-vinculado-plan:${movementId}]`;
@@ -2020,6 +2021,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       .single();
     if (error || !data) {
       console.error('No se pudo crear el presupuesto en Supabase:', error?.message || 'sin fila devuelta');
+      if (error?.code === '23505') throw new Error(budgetConflictMessage);
       throw new Error('No se guardó el presupuesto en la nube. Revisa tu conexión e inténtalo de nuevo.');
     }
     const nuevoPresupuesto = { ...data as Presupuesto, moneda: (data as Presupuesto).moneda || p.moneda };
@@ -2050,6 +2052,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       .single();
     if (error || !data) {
       console.error('No se pudo editar el presupuesto en Supabase:', error?.message || 'sin fila devuelta');
+      if (error?.code === '23505') throw new Error(budgetConflictMessage);
       throw new Error('No se guardaron los cambios en la nube. Recarga los presupuestos e inténtalo de nuevo.');
     }
     const actualizado = { ...data as Presupuesto, moneda: (data as Presupuesto).moneda || updated.moneda };
