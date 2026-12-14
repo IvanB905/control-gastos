@@ -7,19 +7,28 @@ const KEY = 'fintech_data_v2';
 const fake = vi.hoisted(() => {
   type Row = Record<string, any>;
   const tables: Record<string, Row[]> = {};
-  const control: { userId: string | null; beforeMovements: null | (() => void); signOutError: Error | null } = { userId: null, beforeMovements: null, signOutError: null };
+  const control: { userId: string | null; beforeMovements: null | (() => void); signOutError: Error | null; maxRows: number; failPage: number } = { userId: null, beforeMovements: null, signOutError: null, maxRows: 1000, failPage: 0 };
   const storage = new Map<string, string>();
   const query = (table: string) => {
     const filters: ((row: Row) => boolean)[] = [];
     let inserted: Row[] | null = null;
+    let orderKey = '';
+    let max = Infinity;
     const builder: any = {
-      select: () => builder, order: () => builder, limit: () => builder,
+      select: () => builder,
+      order: (key: string) => { orderKey = key; return builder; },
+      limit: (value: number) => { max = value; return builder; },
+      gt: (key: string, value: string) => { filters.push((row) => row[key] > value); return builder; },
       eq: (key: string, value: unknown) => { filters.push((row) => row[key] === value); return builder; },
       insert: (rows: Row[]) => { inserted = rows; return builder; },
       then: (resolve: (value: unknown) => void) => {
         if (table === 'movimientos') control.beforeMovements?.();
         if (inserted) (tables[table] ||= []).push(...inserted);
-        resolve({ data: inserted || (tables[table] || []).filter((row) => filters.every((filter) => filter(row))), error: null });
+        if (table === 'movimientos' && control.failPage && --control.failPage === 0) return resolve({ data: null, error: new Error('red'), count: null });
+        const rows = (tables[table] || []).filter((row) => filters.every((filter) => filter(row)));
+        if (orderKey) rows.sort((a, b) => a[orderKey] < b[orderKey] ? -1 : 1);
+        // Like Supabase: silently cut to the server's maximum.
+        resolve({ data: inserted || rows.slice(0, Math.min(max, control.maxRows)), error: null, count: rows.length });
       },
     };
     return builder;
@@ -56,6 +65,8 @@ beforeEach(async () => {
   fake.control.userId = null;
   fake.control.beforeMovements = null;
   fake.control.signOutError = null;
+  fake.control.maxRows = 1000;
+  fake.control.failPage = 0;
   await load();
   fake.storage.clear();
   alert.mockClear();
@@ -108,5 +119,38 @@ describe('datos guardados en el navegador', () => {
     await useAuthStore.getState().signOut();
     expect(alert).toHaveBeenCalledOnce();
     expect(useAuthStore.getState().user?.id).toBe(ANA);
+  });
+});
+
+describe('más movimientos que el máximo por consulta', () => {
+  const addMovements = (total: number) => {
+    fake.tables.movimientos = Array.from({ length: total }, (_, index) => ({
+      // Ids unrelated to the date order, as with random uuids.
+      id: String((index * 7919) % 100003).padStart(6, '0'),
+      user_id: ANA, cuenta_id: 'c', tipo: 'gasto', estado: 'completado', moneda: 'COP', monto: 1, descripcion: 'x', notas: '',
+      fecha: new Date(Date.UTC(2020, 0, 1 + index)).toISOString().slice(0, 10),
+    }));
+    fake.tables.movimientos.push({ ...fake.tables.movimientos[0], id: 'ajeno', user_id: LUIS });
+    fake.control.userId = ANA;
+  };
+
+  it.each([[0, 1000], [1000, 1000], [2350, 1000], [2350, 500]])('carga %i movimientos con máximo %i', async (total, maxRows) => {
+    addMovements(total);
+    fake.control.maxRows = maxRows;
+    await load();
+    const loaded = useFinanceStore.getState().movimientos;
+    expect(new Set(loaded.map((item) => item.id)).size).toBe(total);
+    expect(loaded).toHaveLength(total);
+    const dates = loaded.map((item) => item.fecha);
+    expect(dates).toEqual([...dates].sort().reverse());
+  });
+
+  it('si falla una página avisa y no muestra una lista incompleta', async () => {
+    addMovements(2350);
+    fake.control.failPage = 2;
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await load();
+    expect(useFinanceStore.getState().movimientos).toEqual([]);
+    expect(useFinanceStore.getState().syncError).toBeTruthy();
   });
 });

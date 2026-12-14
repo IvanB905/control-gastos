@@ -8,9 +8,11 @@ export type MonthlyPlan = {
   projectedIncome: number;
   remainingExpectedIncome: number;
   currentLiquidBalance: number;
+  /** Today's balance, or the projected close of the previous month for future ones. */
+  openingBalance: number;
   paidExpenses: number;
   pendingExpenses: number;
-  /** Unpaid commitments from months before the current one. */
+  /** Unpaid commitments from months before the current one. Future months already have them in openingBalance. */
   overdueExpenses: number;
   plannedReserves: number;
   fnaContribution: number;
@@ -76,6 +78,30 @@ export function calculateMonthlyPlan(
   currency: TipoMoneda,
   now = new Date(),
 ): MonthlyPlan {
+  // Months between now and the requested one; negative for past months.
+  const monthsAhead = (year - now.getFullYear()) * 12 + month - (now.getMonth() + 1);
+  let plan = calculateSingleMonth(accounts, goals, movements, categories, currency, now, Math.min(monthsAhead, 0));
+  for (let offset = 1; offset <= monthsAhead; offset += 1) {
+    plan = calculateSingleMonth(accounts, goals, movements, categories, currency, now, offset, plan.variableMoney);
+  }
+  return plan;
+}
+
+const UNIVERSITY_MONTHS = 6;
+
+function calculateSingleMonth(
+  accounts: Cuenta[],
+  goals: MetaAhorro[],
+  movements: Movimiento[],
+  categories: Categoria[],
+  currency: TipoMoneda,
+  now: Date,
+  monthsAhead: number,
+  previousClose?: number,
+): MonthlyPlan {
+  const date = new Date(now.getFullYear(), now.getMonth() + monthsAhead, 1);
+  const year = date.getFullYear();
+  const month = date.getMonth() + 1;
   const monthlyMovements = movements.filter((movement) => {
     const [movementYear, movementMonth] = movement.fecha.split('-').map(Number);
     return movementYear === year && movementMonth === month && movement.moneda === currency;
@@ -108,7 +134,7 @@ export function calculateMonthlyPlan(
     + monthlyMovements
       .filter((movement) => movement.estado === 'pendiente' && isScheduledCardPayment(movement))
       .reduce((sum, movement) => sum + movement.monto, 0);
-  const overdueExpenses = getOverduePayments(movements, categories, month, year, now)
+  const overdueExpenses = monthsAhead !== 0 ? 0 : getOverduePayments(movements, categories, month, year, now)
     .filter((movement) => movement.moneda === currency)
     .reduce((sum, movement) => sum + movement.monto, 0);
   const plannedReserves = monthlyMovements
@@ -128,19 +154,20 @@ export function calculateMonthlyPlan(
     return sum + (contributionAlreadyPlannedAsExpense ? 0 : account.aporte_mensual || 0);
   }, 0);
 
-  const universityContribution = goals
+  // The goal is spread over six months: later ones have nothing left to save.
+  const universityContribution = monthsAhead >= UNIVERSITY_MONTHS ? 0 : goals
     .filter((goal) => goal.moneda === currency && /universidad|semestre/i.test(goal.nombre))
-    .reduce((sum, goal) => sum + Math.max(goal.monto_objetivo - goal.monto_actual, 0) / 6, 0);
+    .reduce((sum, goal) => sum + Math.max(goal.monto_objetivo - goal.monto_actual, 0) / UNIVERSITY_MONTHS, 0);
   const projectedIncome = estimatedIncome + supplementalIncome;
   const remainingExpectedIncome = Math.max(estimatedIncome - expectedIncomeReceived, 0);
   const currentLiquidBalance = accounts
     .filter((account) => account.moneda === currency && countsTowardAvailableBalance(account))
     .reduce((sum, account) => sum + Number(account.saldo_actual || 0), 0);
-  const currentOrFutureMonth = year > now.getFullYear() || (year === now.getFullYear() && month >= now.getMonth() + 1);
+  const openingBalance = previousClose ?? currentLiquidBalance;
   const monthlyBudgetRemainder = projectedIncome - paidExpenses - pendingExpenses - plannedReserves - fnaContribution - universityContribution;
-  const variableMoney = currentOrFutureMonth
-    ? currentLiquidBalance + remainingExpectedIncome - pendingExpenses - overdueExpenses - plannedReserves - fnaContribution - universityContribution
+  const variableMoney = monthsAhead >= 0
+    ? openingBalance + remainingExpectedIncome - pendingExpenses - overdueExpenses - plannedReserves - fnaContribution - universityContribution
     : monthlyBudgetRemainder;
 
-  return { estimatedIncome, recordedIncome, supplementalIncome, projectedIncome, remainingExpectedIncome, currentLiquidBalance, paidExpenses, pendingExpenses, overdueExpenses, plannedReserves, fnaContribution, universityContribution, variableMoney };
+  return { estimatedIncome, recordedIncome, supplementalIncome, projectedIncome, remainingExpectedIncome, currentLiquidBalance, openingBalance, paidExpenses, pendingExpenses, overdueExpenses, plannedReserves, fnaContribution, universityContribution, variableMoney };
 }

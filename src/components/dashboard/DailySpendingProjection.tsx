@@ -19,7 +19,6 @@ export const DailySpendingProjection: React.FC = () => {
     [cuentas, categorias, metasAhorro, movimientos, selectedMonth, selectedYear, moneda],
   );
 
-  const liquidBalance = plan.currentLiquidBalance;
   const cardDebt = cuentas
     .filter((account) => account.moneda === moneda && account.tipo === 'tarjeta_credito' && account.saldo_actual < 0)
     .reduce((sum, account) => sum + Math.abs(account.saldo_actual), 0);
@@ -30,6 +29,7 @@ export const DailySpendingProjection: React.FC = () => {
   const dailyProjection = Math.max(plan.variableMoney, 0) / remainingDays;
   const shortfall = Math.max(-plan.variableMoney, 0);
   const periodName = `${MESES[selectedMonth - 1]} ${selectedYear}`;
+  const previousMonthName = MESES[(selectedMonth + 10) % 12];
 
   return (
     <section aria-labelledby="daily-spending-title" className="rounded-2xl border border-emerald-200 bg-white p-4 shadow-xs dark:border-emerald-900/50 dark:bg-zinc-900 sm:p-5">
@@ -61,8 +61,8 @@ export const DailySpendingProjection: React.FC = () => {
           </p>
         </div>
         <div className="rounded-xl bg-zinc-50 px-3 py-2.5 dark:bg-zinc-800/70">
-          <p className="text-[10px] font-medium text-zinc-500 dark:text-zinc-400">Saldo líquido neto (sin FNA)</p>
-          <p className="mt-1 text-sm font-bold text-zinc-900 dark:text-white">{formatCurrency(liquidBalance, moneda)}</p>
+          <p className="text-[10px] font-medium text-zinc-500 dark:text-zinc-400">{isFutureMonth ? `Cierre proyectado de ${previousMonthName}` : 'Saldo líquido neto (sin FNA)'}</p>
+          <p className={`mt-1 text-sm font-bold ${plan.openingBalance < 0 ? 'text-rose-600 dark:text-rose-400' : 'text-zinc-900 dark:text-white'}`}>{formatCurrency(plan.openingBalance, moneda)}</p>
         </div>
         <div className="col-span-2 rounded-xl bg-zinc-50 px-3 py-2.5 dark:bg-zinc-800/70 sm:col-span-1">
           <p className="text-[10px] font-medium text-zinc-500 dark:text-zinc-400">Ingreso previsto por recibir</p>
@@ -119,7 +119,9 @@ export const DailySpendingProjection: React.FC = () => {
       )}
 
       <p className="mt-3 text-[10px] leading-4 text-zinc-400">
-        Es una proyección, no dinero disponible hoy: saldo líquido actual + ingreso previsto aún no recibido − compromisos pendientes − pagos vencidos − reservas. Los gastos pagados ya deben estar reflejados en los saldos de las cuentas. El saldo líquido excluye el FNA y las tarjetas; el aporte mensual al FNA sí se reserva en esta proyección.
+        {isFutureMonth
+          ? `Es una proyección, no dinero disponible: parte del cierre proyectado de ${previousMonthName}, que ya encadena los ingresos, compromisos y reservas de los meses intermedios, y aplica los de ${periodName}. Solo cuenta los pagos que ya registraste y supone que no gastas el dinero variable de los meses anteriores.`
+          : 'Es una proyección, no dinero disponible hoy: saldo líquido actual + ingreso previsto aún no recibido − compromisos pendientes − pagos vencidos − reservas. Los gastos pagados ya deben estar reflejados en los saldos de las cuentas. El saldo líquido excluye el FNA y las tarjetas; el aporte mensual al FNA sí se reserva en esta proyección.'}
       </p>
     </section>
   );

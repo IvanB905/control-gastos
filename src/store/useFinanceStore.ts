@@ -247,6 +247,28 @@ const updateRowWithSchemaFallback = async (table: 'cuentas', values: Record<stri
   throw new Error(`La tabla ${table} no acepta la actualización de saldo.`);
 };
 
+/**
+ * Supabase returns at most 1,000 rows per request (less if the project says
+ * so), without any warning. Reads page by page, following the id so that rows
+ * added or deleted meanwhile cannot shift the pages.
+ */
+const fetchAllRows = async <T extends { id: string }>(table: 'movimientos' | 'presupuestos', userId: string): Promise<T[]> => {
+  const rows: T[] = [];
+  for (;;) {
+    let query = supabase.from(table).select('*', { count: 'exact' }).eq('user_id', userId);
+    if (rows.length) query = query.gt('id', rows[rows.length - 1].id);
+    const { data, error, count } = await query.order('id').limit(1000);
+    if (error) throw error;
+    const page = (data || []) as T[];
+    rows.push(...page);
+    // count covers this page and everything after it.
+    if (!page.length || (count !== null && page.length >= count)) return rows;
+  }
+};
+
+const newestFirst = (a: Movimiento, b: Movimiento) =>
+  b.fecha.localeCompare(a.fecha) || (b.created_at || '').localeCompare(a.created_at || '');
+
 type AccountBalance = Pick<Cuenta, 'id' | 'saldo_actual' | 'saldo_fecha'>;
 
 const readBalances = async (accountIds: string[], userId: string): Promise<AccountBalance[]> => {
@@ -334,10 +356,8 @@ const performLocalDataSync = async (userId: string, local: Pick<FinanceState, 'c
     categoryIds.set(localCategory.id, cloudCategory.id);
   }
 
-  const movementResult = await supabase.from('movimientos').select('*').eq('user_id', userId);
-  if (movementResult.error) throw movementResult.error;
   const accountCurrencyById = new Map(cloudAccounts.map((account) => [account.id, account.moneda]));
-  const cloudMovements = ((movementResult.data || []) as Movimiento[]).map((movement) => ({
+  const cloudMovements = (await fetchAllRows<Movimiento>('movimientos', userId)).map((movement) => ({
     ...movement,
     moneda: movement.moneda || accountCurrencyById.get(movement.cuenta_id) || 'COP',
   }));
@@ -370,9 +390,7 @@ const performLocalDataSync = async (userId: string, local: Pick<FinanceState, 'c
     })));
   }
 
-  const budgetResult = await supabase.from('presupuestos').select('*').eq('user_id', userId);
-  if (budgetResult.error) throw budgetResult.error;
-  const cloudBudgets = (budgetResult.data || []) as Presupuesto[];
+  const cloudBudgets = await fetchAllRows<Presupuesto>('presupuestos', userId);
   const budgetKey = (budget: Presupuesto) => [budget.categoria_id, budget.monto_limite, budget.moneda, budget.mes, budget.anio].join('|');
   const knownBudgetKeys = new Set(cloudBudgets.map(budgetKey));
   const missingBudgets = local.presupuestos.flatMap((budget) => {
@@ -592,21 +610,21 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         }
       }
 
-      const [resCuentas, resCategorias, resMovimientos, resPresupuestos] = await Promise.all([
+      const [resCuentas, resCategorias, movimientos, presupuestos] = await Promise.all([
         supabase.from('cuentas').select('*').eq('user_id', userId),
         supabase.from('categorias').select('*').eq('user_id', userId),
-        supabase.from('movimientos').select('*').eq('user_id', userId).order('fecha', { ascending: false }),
-        supabase.from('presupuestos').select('*').eq('user_id', userId),
+        fetchAllRows<Movimiento>('movimientos', userId),
+        fetchAllRows<Presupuesto>('presupuestos', userId),
       ]);
 
-      const queryError = [resCuentas.error, resCategorias.error, resMovimientos.error, resPresupuestos.error].find(Boolean);
+      const queryError = [resCuentas.error, resCategorias.error].find(Boolean);
       if (queryError) throw queryError;
       if (await sessionChanged()) return;
       set({
         cuentas: resCuentas.data || [],
         categorias: resCategorias.data || [],
-        movimientos: dedupeImportedMovements((resMovimientos.data || []) as Movimiento[]),
-        presupuestos: resPresupuestos.data || [],
+        movimientos: dedupeImportedMovements(movimientos.sort(newestFirst)),
+        presupuestos,
         metasAhorro: goalSync.metasAhorro,
         syncError: goalSync.schemaMissing ? savingsGoalsSchemaMessage : null,
       });
