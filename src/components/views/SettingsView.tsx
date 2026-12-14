@@ -25,7 +25,7 @@ import { formatCurrency } from '../../lib/utils';
 import { NotificationCaptureSettings } from './NotificationCaptureSettings';
 
 export const SettingsView: React.FC = () => {
-  const { categorias, eliminarCategoria, movimientos, cuentas, presupuestos, metasAhorro, cargarDatos, restablecerDatosDemo } = useFinanceStore();
+  const { categorias, eliminarCategoria, movimientos, cuentas, presupuestos, metasAhorro, cargarDatos, isLoading } = useFinanceStore();
   const { moneda, setMoneda } = useAppStore();
   const { user, signOut, setAuthModalOpen } = useAuthStore();
 
@@ -91,12 +91,17 @@ export const SettingsView: React.FC = () => {
     setTimeout(() => setStatusMessage(null), 3500);
   };
 
-  const handleResetDemoData = () => {
-    if (confirm('¿Deseas restablecer la configuración inicial de tus cuentas? Esto borrará movimientos, presupuestos, metas y otros datos guardados localmente.')) {
-      restablecerDatosDemo();
-      setStatusMessage('Datos restablecidos al estado inicial correctamente.');
-      setTimeout(() => setStatusMessage(null), 3500);
+  const handleReloadData = async () => {
+    setActionError(null);
+    setStatusMessage(null);
+    await cargarDatos();
+    const { syncError } = useFinanceStore.getState();
+    if (syncError) {
+      setActionError(syncError);
+      return;
     }
+    setStatusMessage('Datos actualizados desde tu cuenta.');
+    setTimeout(() => setStatusMessage(null), 3500);
   };
 
   return (
@@ -402,7 +407,7 @@ export const SettingsView: React.FC = () => {
             </div>
 
             <p className="text-xs text-zinc-500 dark:text-zinc-400 leading-relaxed">
-              Exporta una copia completa en JSON o restablece la configuración inicial de tus cuentas.
+              Exporta una copia completa en JSON o vuelve a cargar tus datos desde la nube.
             </p>
 
             <div className="space-y-2.5">
@@ -415,11 +420,12 @@ export const SettingsView: React.FC = () => {
               </button>
 
               <button
-                onClick={handleResetDemoData}
-                className="w-full flex items-center justify-center gap-2 py-2 px-3 border border-zinc-200 dark:border-zinc-800 hover:border-zinc-300 dark:hover:border-zinc-700 text-zinc-600 dark:text-zinc-400 rounded-xl text-xs font-semibold transition-colors cursor-pointer"
+                onClick={() => void handleReloadData()}
+                disabled={isLoading}
+                className="disabled:opacity-60 w-full flex items-center justify-center gap-2 py-2 px-3 border border-zinc-200 dark:border-zinc-800 hover:border-zinc-300 dark:hover:border-zinc-700 text-zinc-600 dark:text-zinc-400 rounded-xl text-xs font-semibold transition-colors cursor-pointer"
               >
                 <RefreshCw className="w-3.5 h-3.5" />
-                <span>Sincronizar / Restablecer Datos</span>
+                <span>{isLoading ? 'Sincronizando…' : 'Sincronizar datos'}</span>
               </button>
             </div>
           </div>

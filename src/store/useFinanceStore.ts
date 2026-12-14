@@ -5,92 +5,6 @@ import { countsTowardAvailableBalance } from '../lib/utils';
 import { importMarker } from '../lib/bankCsv';
 import { comesFromImport, isUnapplied, movementBalanceDelta, needsBalanceUpdate, roundMoney, withUnapplied, withoutUnapplied } from '../lib/importBalance';
 
-// Configuración inicial basada en las cuentas informadas por el usuario.
-const DEFAULT_CUENTAS: Cuenta[] = [
-  {
-    id: 'c1',
-    user_id: 'user1',
-    nombre: 'Bancolombia Nómina',
-    tipo: 'banco',
-    saldo_inicial: 1931002.86,
-    saldo_actual: 1931002.86,
-    moneda: 'COP',
-    color: '#004481',
-    icono: 'Landmark',
-    es_predeterminada: true,
-    // Nómina + bono de transporte de $400.000 al mes. El bono semanal es el mismo ingreso.
-    ingreso_mensual_estimado: 2269516,
-    saldo_fecha: '2026-09-30',
-  },
-  {
-    id: 'c2',
-    user_id: 'user1',
-    nombre: 'Nequi',
-    tipo: 'nequi_daviplata',
-    saldo_inicial: 0,
-    saldo_actual: 0,
-    moneda: 'COP',
-    color: '#E11900',
-    icono: 'Smartphone',
-    es_predeterminada: false,
-  },
-  {
-    id: 'c3',
-    user_id: 'user1',
-    nombre: 'Fondo Nacional del Ahorro',
-    tipo: 'ahorro',
-    saldo_inicial: 400000,
-    saldo_actual: 400000,
-    moneda: 'COP',
-    color: '#F59E0B',
-    icono: 'ShieldCheck',
-    es_predeterminada: false,
-    aporte_mensual: 200000,
-    saldo_fecha: '2026-10-21',
-  },
-  {
-    id: 'c4',
-    user_id: 'user1',
-    nombre: 'Mastercard Bancolombia',
-    tipo: 'tarjeta_credito',
-    saldo_inicial: -536271,
-    saldo_actual: -536271,
-    moneda: 'COP',
-    color: '#8B5CF6',
-    icono: 'CreditCard',
-    es_predeterminada: false,
-    limite_credito: 1500000,
-    saldo_fecha: '2026-10-21',
-  },
-  {
-    id: 'c5',
-    user_id: 'user1',
-    nombre: 'Crédito libre inversión Bancolombia',
-    tipo: 'credito_libre_inversion',
-    saldo_inicial: -12600000,
-    saldo_actual: -12600000,
-    moneda: 'COP',
-    color: '#DC2626',
-    icono: 'CreditCard',
-    es_predeterminada: false,
-    plazo_meses: 60,
-    saldo_fecha: '2026-10-21',
-  },
-  {
-    id: 'c6',
-    user_id: 'user1',
-    nombre: 'Mastercard Bancolombia USD',
-    tipo: 'tarjeta_credito',
-    saldo_inicial: -6,
-    saldo_actual: -6,
-    moneda: 'USD',
-    color: '#6366F1',
-    icono: 'CreditCard',
-    es_predeterminada: false,
-    saldo_fecha: '2026-09-30',
-  },
-];
-
 const DEFAULT_CATEGORIAS: Categoria[] = [
   { id: 'cat1', user_id: 'user1', nombre: 'Mercado & Supermercado', tipo: 'gasto', icono: 'Utensils', color: '#EF4444' },
   { id: 'cat2', user_id: 'user1', nombre: 'Transporte & Gasolina', tipo: 'gasto', icono: 'Car', color: '#F97316' },
@@ -146,7 +60,6 @@ interface FinanceState {
   agregarCategoria: (cat: Omit<Categoria, 'id' | 'user_id'>) => Promise<void>;
   eliminarCategoria: (id: string) => Promise<void>;
   calcularResumenes: () => void;
-  restablecerDatosDemo: () => void;
 }
 
 const LOCAL_STORAGE_KEY = 'fintech_data_v2';
@@ -176,38 +89,7 @@ const loadSavedData = () => {
   return null;
 };
 
-const rawSavedLocalData = loadSavedData();
-
-// Actualiza el perfil inicial dentro de datos locales antiguos sin tocar
-// movimientos, categorías, presupuestos ni metas del usuario.
-const migrateSavedProfile = (saved: any) => {
-  if (!saved || saved.perfilPersonalVersion >= 1 || !Array.isArray(saved.cuentas)) return saved;
-
-  const normalize = (value: string) => value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
-  const profileByName = new Map(DEFAULT_CUENTAS.map((cuenta) => [normalize(cuenta.nombre), cuenta]));
-  const matchingAccounts = saved.cuentas.filter((cuenta: Cuenta) => profileByName.has(normalize(cuenta.nombre)));
-  if (matchingAccounts.length === 0) return saved;
-
-  const cuentasActualizadas = saved.cuentas.map((cuenta: Cuenta) => {
-    const perfil = profileByName.get(normalize(cuenta.nombre));
-    if (!perfil) return cuenta;
-    // Conserva el ID para no romper movimientos asociados a la cuenta.
-    return { ...cuenta, ...perfil, id: cuenta.id, user_id: cuenta.user_id || perfil.user_id };
-  });
-  const nombresExistentes = new Set(cuentasActualizadas.map((cuenta: Cuenta) => normalize(cuenta.nombre)));
-  DEFAULT_CUENTAS.forEach((cuenta) => {
-    if (!nombresExistentes.has(normalize(cuenta.nombre))) cuentasActualizadas.push(cuenta);
-  });
-
-  return { ...saved, cuentas: cuentasActualizadas, perfilPersonalVersion: 1 };
-};
-
-const savedLocalData = migrateSavedProfile(rawSavedLocalData);
-if (savedLocalData && savedLocalData !== rawSavedLocalData) {
-  try {
-    localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(savedLocalData));
-  } catch (e) {}
-}
+const savedLocalData = loadSavedData();
 
 const persistLocally = (state: FinanceState) => {
   try {
@@ -219,7 +101,6 @@ const persistLocally = (state: FinanceState) => {
         movimientos: state.movimientos,
         presupuestos: state.presupuestos,
         metasAhorro: state.metasAhorro,
-        perfilPersonalVersion: 1,
       })
     );
   } catch (e) {}
@@ -523,7 +404,7 @@ const syncLocalDataToCloud = (userId: string, local: Pick<FinanceState, 'cuentas
 };
 
 export const useFinanceStore = create<FinanceState>((set, get) => ({
-  cuentas: savedLocalData?.cuentas || DEFAULT_CUENTAS,
+  cuentas: savedLocalData?.cuentas || [],
   categorias: savedLocalData?.categorias || DEFAULT_CATEGORIAS,
   movimientos: savedLocalData?.movimientos || DEFAULT_MOVIMIENTOS,
   presupuestos: savedLocalData?.presupuestos || DEFAULT_PRESUPUESTOS,
@@ -630,9 +511,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       const localDataNeedsSync = Boolean(localSnapshot && (
         (Array.isArray(localSnapshot.movimientos) && localSnapshot.movimientos.length > 0)
         || (Array.isArray(localSnapshot.presupuestos) && localSnapshot.presupuestos.length > 0)
-        || (Array.isArray(localSnapshot.cuentas) && localSnapshot.cuentas.some((localAccount: Cuenta) =>
-          !DEFAULT_CUENTAS.some((defaultAccount) => normalizeSyncKey(defaultAccount.nombre) === normalizeSyncKey(localAccount.nombre)
-            && defaultAccount.moneda === localAccount.moneda)))
+        || (Array.isArray(localSnapshot.cuentas) && localSnapshot.cuentas.length > 0)
         || (Array.isArray(localSnapshot.categorias) && localSnapshot.categorias.some((localCategory: Categoria) =>
           !DEFAULT_CATEGORIAS.some((defaultCategory) => normalizeSyncKey(defaultCategory.nombre) === normalizeSyncKey(localCategory.nombre)
             && defaultCategory.tipo === localCategory.tipo)))
@@ -2043,19 +1922,5 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       movimientos: state.movimientos.map((movement) => movement.categoria_id === id ? { ...movement, categoria_id: null } : movement),
     }));
     persistLocally(get());
-  },
-
-  restablecerDatosDemo: () => {
-    try {
-      localStorage.removeItem(LOCAL_STORAGE_KEY);
-    } catch (e) {}
-    set({
-      cuentas: DEFAULT_CUENTAS,
-      categorias: DEFAULT_CATEGORIAS,
-      movimientos: DEFAULT_MOVIMIENTOS,
-      presupuestos: DEFAULT_PRESUPUESTOS,
-      metasAhorro: DEFAULT_METAS_AHORRO,
-    });
-    get().calcularResumenes();
   },
 }));

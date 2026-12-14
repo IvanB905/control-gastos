@@ -46,7 +46,7 @@ Sistema integral de gestión de finanzas personales, presupuestos, alcancías de
 6. **Configuración & Categorías:**
    - Creación y eliminación de categorías personalizadas con paleta de colores.
    - Estado de la conexión Supabase y panel de seguridad RLS.
-   - Descarga de copia de seguridad en JSON y restablecimiento de datos.
+   - Descarga de copia de seguridad en JSON y recarga de datos desde la nube.
 
 ---
 
