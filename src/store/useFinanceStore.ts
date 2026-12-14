@@ -3,15 +3,7 @@ import type { Cuenta, Categoria, Movimiento, Presupuesto, MetaAhorro, ResumenMen
 import { supabase } from '../lib/supabase';
 import { countsTowardAvailableBalance } from '../lib/utils';
 import { importMarker } from '../lib/bankCsv';
-
-function movementBalanceDelta(movement: Movimiento) {
-  if (movement.estado !== 'completado') return 0;
-  if (movement.tipo === 'ingreso') return movement.monto;
-  if (movement.tipo === 'gasto') return -movement.monto;
-  if (movement.notas?.includes('[flujo:salida]')) return -movement.monto;
-  if (movement.notas?.includes('[flujo:entrada]')) return movement.monto;
-  return 0;
-}
+import { comesFromImport, isUnapplied, movementBalanceDelta, needsBalanceUpdate, roundMoney, withUnapplied, withoutUnapplied } from '../lib/importBalance';
 
 // Configuración inicial basada en las cuentas informadas por el usuario.
 const DEFAULT_CUENTAS: Cuenta[] = [
@@ -167,6 +159,10 @@ const linkedPaidPlanMarker = (movementId: string) => `[pago-vinculado-plan:${mov
 function withoutTransferFlow(notes?: string | null) {
   return (notes || '').replace(/\[flujo:(?:entrada|salida)\]/g, '').trim();
 }
+
+// A plan that replaces an imported row takes over its effect on the balance.
+const inheritUnapplied = (planNotes: string, importedNotes?: string | null) =>
+  isUnapplied(importedNotes) ? withUnapplied(planNotes) : planNotes;
 
 function getScheduledTransferDestination(notas?: string) {
   return notas?.match(/\[destino:([^\]]+)\]/)?.[1] || null;
@@ -340,6 +336,45 @@ const updateRowWithSchemaFallback = async (table: 'cuentas', values: Record<stri
     delete payload[missingColumn];
   }
   throw new Error(`La tabla ${table} no acepta la actualización de saldo.`);
+};
+
+type AccountBalance = Pick<Cuenta, 'id' | 'saldo_actual' | 'saldo_fecha'>;
+
+const readBalances = async (accountIds: string[], userId: string): Promise<AccountBalance[]> => {
+  const { data, error } = await supabase.from('cuentas')
+    .select('id, saldo_actual, saldo_fecha')
+    .eq('user_id', userId)
+    .in('id', accountIds);
+  if (error) throw error;
+  if (accountIds.some((id) => !data?.some((row) => row.id === id))) throw new Error('No se encontraron todas las cuentas en tu perfil. Recarga los datos e inténtalo de nuevo.');
+  return (data as AccountBalance[]).map((row) => ({ ...row, saldo_actual: Number(row.saldo_actual) }));
+};
+
+// Writes absolute balances. The movements trigger adjusts saldo_actual on its
+// own, so callers read the balance BEFORE touching movements and write the
+// final value AFTER; adding a delta to a later read would count it twice.
+const writeBalances = async (balances: AccountBalance[], userId: string) => {
+  for (const balance of balances) {
+    const { data, error } = await supabase.from('cuentas')
+      .update({ saldo_actual: balance.saldo_actual, saldo_fecha: balance.saldo_fecha || null })
+      .eq('id', balance.id)
+      .eq('user_id', userId)
+      .select('id');
+    if (error) throw error;
+    if (!data?.length) throw new Error('No se pudo guardar el saldo de una cuenta.');
+  }
+};
+
+const saveNotes = async (rows: { id: string; notas: string }[], userId: string) => {
+  for (const row of rows) {
+    const { data, error } = await supabase.from('movimientos')
+      .update({ notas: row.notas })
+      .eq('id', row.id)
+      .eq('user_id', userId)
+      .select('id');
+    if (error) throw error;
+    if (!data?.length) throw new Error('Un movimiento cambió en otra sesión. Recarga los datos e inténtalo de nuevo.');
+  }
 };
 
 // Merges this browser's saved finance data into the authenticated user's cloud data.
@@ -964,136 +999,104 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
   },
 
   reconciliarSaldosImportados: async () => {
-    const { cuentas, movimientos } = get();
     const { data: { session } } = await supabase.auth.getSession();
     if (!session) throw new Error('Inicia sesión para actualizar los saldos de tus cuentas.');
 
-    const cuentasPorId = new Map(cuentas.map((cuenta) => [cuenta.id, cuenta]));
-    const cambios = new Map<string, { delta: number; fecha: string; movimientos: number }>();
-    movimientos.forEach((movimiento) => {
-      const cuenta = cuentasPorId.get(movimiento.cuenta_id);
-      if (!importMarker(movimiento.notas) || movimiento.estado !== 'completado' || !cuenta?.saldo_fecha || movimiento.fecha <= cuenta.saldo_fecha) return;
-      const delta = movementBalanceDelta(movimiento);
-      if (!delta) return;
-      const actual = cambios.get(cuenta.id) || { delta: 0, fecha: cuenta.saldo_fecha, movimientos: 0 };
-      actual.delta += delta;
-      actual.fecha = movimiento.fecha > actual.fecha ? movimiento.fecha : actual.fecha;
-      actual.movimientos += 1;
-      cambios.set(cuenta.id, actual);
+    const { cuentas, movimientos } = get();
+    const fechaPorCuenta = new Map(cuentas.map((cuenta) => [cuenta.id, cuenta.saldo_fecha]));
+    const pendientes = movimientos.filter((movimiento) => needsBalanceUpdate(movimiento, fechaPorCuenta.get(movimiento.cuenta_id)));
+    if (pendientes.length === 0) return { movimientosAplicados: 0, cuentasActualizadas: 0 };
+
+    const anteriores = await readBalances([...new Set(pendientes.map((movimiento) => movimiento.cuenta_id))], session.user.id);
+    if (anteriores.some((cuenta) => (cuenta.saldo_fecha || '') !== (fechaPorCuenta.get(cuenta.id) || ''))) {
+      throw new Error('El saldo cambió en otra sesión. Recarga los datos antes de actualizar los saldos.');
+    }
+    const nuevos = anteriores.map((cuenta) => {
+      const propios = pendientes.filter((movimiento) => movimiento.cuenta_id === cuenta.id);
+      return {
+        id: cuenta.id,
+        saldo_actual: roundMoney(propios.reduce((total, movimiento) => total + movementBalanceDelta(movimiento), cuenta.saldo_actual)),
+        saldo_fecha: propios.reduce((latest, movimiento) => movimiento.fecha > latest ? movimiento.fecha : latest, cuenta.saldo_fecha || ''),
+      };
     });
 
-    if (cambios.size === 0) return { movimientosAplicados: 0, cuentasActualizadas: 0 };
-    const actualizaciones = [...cambios.entries()].map(([id, cambio]) => {
-      const cuenta = cuentasPorId.get(id)!;
-      return { cuenta, saldo_actual: cuenta.saldo_actual + cambio.delta, saldo_fecha: cambio.fecha, ...cambio };
-    });
-    const guardadas: typeof actualizaciones = [];
+    const marcados = pendientes.filter((movimiento) => isUnapplied(movimiento.notas));
+    const notas = new Map(marcados.map((movimiento) => [movimiento.id, withoutUnapplied(movimiento.notas)]));
     try {
-      for (const actualizacion of actualizaciones) {
-        const { error } = await supabase.from('cuentas')
-          .update({ saldo_actual: actualizacion.saldo_actual, saldo_fecha: actualizacion.saldo_fecha })
-          .eq('id', actualizacion.cuenta.id)
-          .eq('user_id', session.user.id);
-        if (error) throw error;
-        guardadas.push(actualizacion);
-      }
+      await saveNotes([...notas].map(([id, nota]) => ({ id, notas: nota })), session.user.id);
+      await writeBalances(nuevos, session.user.id);
     } catch (error) {
-      await Promise.all(guardadas.map(({ cuenta }) => supabase.from('cuentas')
-        .update({ saldo_actual: cuenta.saldo_actual, saldo_fecha: cuenta.saldo_fecha || null })
-        .eq('id', cuenta.id).eq('user_id', session.user.id)));
+      try {
+        await saveNotes(marcados.map((movimiento) => ({ id: movimiento.id, notas: movimiento.notas || '' })), session.user.id);
+        await writeBalances(anteriores, session.user.id);
+      } catch {
+        set({ syncError: 'La actualización de saldos quedó incompleta. Recarga los datos y confirma el saldo de tus cuentas.' });
+      }
       throw error;
     }
 
-    const fechasPorCuenta = new Map(actualizaciones.map((item) => [item.cuenta.id, item]));
     set((state) => ({
-      cuentas: state.cuentas.map((cuenta) => {
-        const actualizacion = fechasPorCuenta.get(cuenta.id);
-        return actualizacion
-          ? { ...cuenta, saldo_actual: actualizacion.saldo_actual, saldo_fecha: actualizacion.saldo_fecha }
-          : cuenta;
-      }),
+      movimientos: state.movimientos.map((item) => notas.has(item.id) ? { ...item, notas: notas.get(item.id) } : item),
+      cuentas: state.cuentas.map((cuenta) => ({ ...cuenta, ...nuevos.find((item) => item.id === cuenta.id) })),
     }));
     get().calcularResumenes();
     persistLocally(get());
-    return {
-      movimientosAplicados: actualizaciones.reduce((total, item) => total + item.movimientos, 0),
-      cuentasActualizadas: actualizaciones.length,
-    };
+    return { movimientosAplicados: pendientes.length, cuentasActualizadas: nuevos.length };
   },
 
   importarMovimientos: async (nuevos, opciones) => {
     if (nuevos.length === 0) return;
-
     const actualizarSaldos = opciones?.actualizarSaldos ?? false;
-    const fechaUltimaPorCuenta = new Map<string, string>();
-    if (actualizarSaldos) {
-      nuevos.forEach((movimiento) => {
-        const cuenta = get().cuentas.find((item) => item.id === movimiento.cuenta_id);
-        if (movimiento.estado !== 'completado' || (cuenta?.saldo_fecha && movimiento.fecha <= cuenta.saldo_fecha)) return;
-        const fechaActual = fechaUltimaPorCuenta.get(movimiento.cuenta_id) || '';
-        if (movimiento.fecha > fechaActual) fechaUltimaPorCuenta.set(movimiento.cuenta_id, movimiento.fecha);
-      });
-    }
     const { data: { session } } = await supabase.auth.getSession();
-    let importados: Movimiento[];
+    if (!session) throw new Error('Inicia sesión para importar movimientos en tu cuenta.');
+    const userId = session.user.id;
 
-    if (session) {
-      const cuentaIds = [...new Set(nuevos.map((movimiento) => movimiento.cuenta_id))];
-      const { data, error } = await supabase
-        .from('movimientos')
-        .insert(nuevos.map((movimiento) => ({ ...movimiento, user_id: session.user.id })))
-        .select();
+    const anteriores = await readBalances([...new Set(nuevos.map((movimiento) => movimiento.cuenta_id))], userId);
+    const fechaCorte = new Map(anteriores.map((cuenta) => [cuenta.id, cuenta.saldo_fecha || '']));
+    const aplicaAlSaldo = (movimiento: Omit<Movimiento, 'id' | 'created_at'>) => actualizarSaldos
+      && movementBalanceDelta(movimiento) !== 0
+      && movimiento.fecha > (fechaCorte.get(movimiento.cuenta_id) || '');
+    const saldos = anteriores.map((cuenta) => {
+      const aplicados = nuevos.filter((movimiento) => movimiento.cuenta_id === cuenta.id && aplicaAlSaldo(movimiento));
+      return {
+        id: cuenta.id,
+        saldo_actual: roundMoney(aplicados.reduce((total, movimiento) => total + movementBalanceDelta(movimiento), cuenta.saldo_actual)),
+        saldo_fecha: aplicados.reduce((latest, movimiento) => movimiento.fecha > latest ? movimiento.fecha : latest, cuenta.saldo_fecha || '') || undefined,
+      };
+    });
 
-      if (error || !data) throw error || new Error('No se pudo guardar la importación.');
-      importados = data as Movimiento[];
-
-      if (actualizarSaldos) {
-        for (const cuentaId of cuentaIds) {
-          const { data: cuentaActual, error: readError } = await supabase
-            .from('cuentas')
-            .select('saldo_actual, saldo_fecha')
-            .eq('id', cuentaId)
-            .eq('user_id', session.user.id)
-            .single();
-          if (readError || !cuentaActual) throw readError || new Error('No se pudo actualizar el saldo de la cuenta.');
-          const movimientosPosteriores = importados.filter((movimiento) => movimiento.cuenta_id === cuentaId
-            && movimiento.estado === 'completado' && movimiento.fecha > (cuentaActual.saldo_fecha || ''));
-          const delta = movimientosPosteriores.reduce((total, movimiento) => total + movementBalanceDelta(movimiento), 0);
-          const fechaSaldo = movimientosPosteriores.reduce((latest, movimiento) => movimiento.fecha > latest ? movimiento.fecha : latest, cuentaActual.saldo_fecha || '');
-          if (movimientosPosteriores.length === 0) continue;
-          const { error: updateError } = await supabase
-            .from('cuentas')
-            .update({
-              saldo_actual: Number(cuentaActual.saldo_actual) + delta,
-              saldo_fecha: fechaSaldo || null,
-            })
-            .eq('id', cuentaId)
-            .eq('user_id', session.user.id);
-          if (updateError) throw updateError;
-        }
-      }
-    } else {
-      importados = nuevos.map((movimiento, index) => ({
+    const { data, error } = await supabase
+      .from('movimientos')
+      .insert(nuevos.map((movimiento) => ({
         ...movimiento,
-        id: `import_${Date.now()}_${index}`,
-      }));
+        notas: movementBalanceDelta(movimiento) !== 0 && !aplicaAlSaldo(movimiento) ? withUnapplied(movimiento.notas) : movimiento.notas,
+        user_id: userId,
+      })))
+      .select();
+    if (error || !data) throw error || new Error('No se pudo guardar la importación.');
+    const importados = data as Movimiento[];
+
+    try {
+      await writeBalances(saldos, userId);
+    } catch (balanceError) {
+      // Undo the whole import so that retrying cannot duplicate the rows.
+      try {
+        const { error: deleteError } = await supabase.from('movimientos')
+          .delete()
+          .eq('user_id', userId)
+          .in('id', importados.map((movimiento) => movimiento.id));
+        if (deleteError) throw deleteError;
+        await writeBalances(anteriores, userId);
+      } catch {
+        set({ syncError: 'La importación quedó incompleta. Recarga los datos y confirma el saldo de tus cuentas antes de volver a importar.' });
+        throw new Error('La importación falló y no se pudo revertir por completo. Recarga los datos antes de volver a importar.');
+      }
+      throw balanceError;
     }
 
     set((state) => ({
       movimientos: [...importados, ...state.movimientos],
-      cuentas: state.cuentas.map((cuenta) => {
-        if (!actualizarSaldos) return cuenta;
-        const movimientosPosteriores = importados.filter((movimiento) => movimiento.cuenta_id === cuenta.id
-          && movimiento.estado === 'completado' && movimiento.fecha > (cuenta.saldo_fecha || ''));
-        const saldoDelta = movimientosPosteriores.reduce((delta, movimiento) => delta + movementBalanceDelta(movimiento), 0);
-        const fechaImportada = fechaUltimaPorCuenta.get(cuenta.id);
-        const saldoFecha = fechaImportada && fechaImportada > (cuenta.saldo_fecha || '')
-          ? fechaImportada
-          : cuenta.saldo_fecha;
-        return movimientosPosteriores.length > 0
-          ? { ...cuenta, saldo_actual: cuenta.saldo_actual + saldoDelta, saldo_fecha: saldoFecha }
-          : cuenta;
-      }),
+      cuentas: state.cuentas.map((cuenta) => ({ ...cuenta, ...saldos.find((item) => item.id === cuenta.id) })),
     }));
     get().calcularResumenes();
     persistLocally(get());
@@ -1175,7 +1178,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       const incorrectPair = pairs[0];
       const card = get().cuentas.find((account) => account.id === incorrectPair.cuenta_id);
       if (!card) continue;
-      const correctedNotes = [withoutTransferFlow(incorrectPair.notas), reconciledImportMarker(actual.id), '[abono-usd-no-convertido]'].filter(Boolean).join(' ');
+      const correctedNotes = [withoutUnapplied(withoutTransferFlow(incorrectPair.notas)), reconciledImportMarker(actual.id), '[abono-usd-no-convertido]'].filter(Boolean).join(' ');
       const { data: correctedMovement, error: pairError } = await supabase.from('movimientos')
         .update({ notas: correctedNotes })
         .eq('id', incorrectPair.id)
@@ -1221,7 +1224,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         notas: plan.notas,
         estado: plan.estado,
       };
-      const planNotes = [plan.notas, reconciliationNote(actual.id)].filter(Boolean).join(' ');
+      const planNotes = inheritUnapplied([plan.notas, reconciliationNote(actual.id)].filter(Boolean).join(' '), actual.notas);
       const { data: updatedPlan, error: planError } = await supabase.from('movimientos')
         .update({
           monto: actual.monto,
@@ -1240,7 +1243,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         throw new Error('No se pudo actualizar la cuota del crédito; el movimiento importado no se modificó.');
       }
 
-      const referenceNotes = [withoutTransferFlow(actual.notas), reconciledImportMarker(plan.id)].filter(Boolean).join(' ');
+      const referenceNotes = [withoutUnapplied(withoutTransferFlow(actual.notas)), reconciledImportMarker(plan.id)].filter(Boolean).join(' ');
       const { data: updatedActual, error: actualError } = await supabase.from('movimientos')
         .update({ tipo: 'transferencia', categoria_id: null, notas: referenceNotes })
         .eq('id', actual.id)
@@ -1312,7 +1315,8 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         notas: plan.notas,
         estado: plan.estado,
       };
-      const planNotes = [plan.notas, reconciliationNote(actual.id)].filter(Boolean).join(' ');
+      const basePlanNotes = [plan.notas, reconciliationNote(actual.id)].filter(Boolean).join(' ');
+      const planNotes = sameCurrency ? inheritUnapplied(basePlanNotes, actual.notas) : basePlanNotes;
       const planUpdate = sameCurrency
         ? {
             monto: actual.monto,
@@ -1338,7 +1342,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       if (planError || !updatedPlan) throw new Error('No se pudo marcar como pagado el compromiso que coincide con el extracto.');
 
       if (sameCurrency) {
-        const actualNotes = [withoutTransferFlow(actual.notas), reconciledImportMarker(plan.id)].filter(Boolean).join(' ');
+        const actualNotes = [withoutUnapplied(withoutTransferFlow(actual.notas)), reconciledImportMarker(plan.id)].filter(Boolean).join(' ');
         const { data: updatedActual, error: actualError } = await supabase.from('movimientos')
           .update({ tipo: 'transferencia', categoria_id: null, notas: actualNotes })
           .eq('id', actual.id)
@@ -1434,7 +1438,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       }
 
       const previousPlan = { monto: plan.monto, fecha: plan.fecha, descripcion: plan.descripcion, notas: plan.notas, estado: plan.estado };
-      const planNotes = [plan.notas, '[flujo:salida]', reconciliationNote(actual.id)].filter(Boolean).join(' ');
+      const planNotes = inheritUnapplied([plan.notas, '[flujo:salida]', reconciliationNote(actual.id)].filter(Boolean).join(' '), actual.notas);
       const { data: updatedPlan, error: planError } = await supabase.from('movimientos')
         .update({
           monto: actual.monto,
@@ -1466,7 +1470,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
           : 'No se pudo completar el pago programado de tarjeta; el saldo se revirtió.');
       }
 
-      const referenceNotes = [withoutTransferFlow(actual.notas), reconciledImportMarker(plan.id)].filter(Boolean).join(' ');
+      const referenceNotes = [withoutUnapplied(withoutTransferFlow(actual.notas)), reconciledImportMarker(plan.id)].filter(Boolean).join(' ');
       const { data: updatedActual, error: actualError } = await supabase.from('movimientos')
         .update({ notas: referenceNotes })
         .eq('id', actual.id)
@@ -1530,8 +1534,16 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     if ((updated.moneda || previous.moneda) !== nextAccount.moneda) throw new Error('La moneda del movimiento no coincide con la cuenta.');
     if (updated.monto !== undefined && (!Number.isFinite(updated.monto) || updated.monto <= 0)) throw new Error('El monto debe ser mayor que cero.');
 
+    const unapplied = isUnapplied(previous.notas);
+    const preservedBalances = unapplied
+      ? await readBalances([...new Set([previous.cuenta_id, nextAccountId])], session.user.id)
+      : [];
+    const changes = unapplied && updated.estado === 'pendiente'
+      ? { ...updated, notas: withoutUnapplied(previous.notas) }
+      : updated;
+
     const { data, error } = await supabase.from('movimientos')
-      .update(updated)
+      .update(changes)
       .eq('id', id)
       .eq('user_id', session.user.id)
       .select('*')
@@ -1541,19 +1553,22 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       throw new Error('No se guardaron los cambios en la nube. Revisa tu conexión e inténtalo de nuevo.');
     }
 
+    let preserveFailed = false;
+    try { await writeBalances(preservedBalances, session.user.id); } catch { preserveFailed = true; }
+
     const updatedAccountIds = [...new Set([previous.cuenta_id, (data as Movimiento).cuenta_id])];
     const { data: refreshedAccounts, error: accountError } = await supabase.from('cuentas')
       .select('*')
       .eq('user_id', session.user.id)
       .in('id', updatedAccountIds);
-    if (accountError || updatedAccountIds.some((accountId) => !refreshedAccounts?.some((item) => item.id === accountId))) {
+    if (preserveFailed || accountError || updatedAccountIds.some((accountId) => !refreshedAccounts?.some((item) => item.id === accountId))) {
       set((state) => ({
         movimientos: state.movimientos.map((item) => item.id === id ? data as Movimiento : item),
-        syncError: 'El movimiento se guardó, pero no se pudo actualizar el saldo visible. Recarga los datos.',
+        syncError: 'El movimiento se guardó, pero no se pudo confirmar el saldo de la cuenta. Recarga los datos y revísalo.',
       }));
       get().calcularResumenes();
       persistLocally(get());
-      throw new Error('El movimiento sí se guardó, pero no se pudo actualizar el saldo visible. Recarga los datos.');
+      throw new Error('El movimiento sí se guardó, pero no se pudo confirmar el saldo de la cuenta. Recarga los datos y revísalo.');
     }
 
     set((state) => ({
@@ -1573,6 +1588,9 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     }
     const { data: { session } } = await supabase.auth.getSession();
     if (!session) throw new Error('Inicia sesión para eliminar movimientos sincronizados.');
+    const preservedBalances = isUnapplied(deletedMovement.notas)
+      ? await readBalances([deletedMovement.cuenta_id], session.user.id)
+      : [];
     {
       const { data: deletedRows, error: deleteError } = await supabase.from('movimientos')
         .delete()
@@ -1608,6 +1626,9 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       }
     }
 
+    let preserveFailed = false;
+    try { await writeBalances(preservedBalances, session.user.id); } catch { preserveFailed = true; }
+
     const relatedAccountId = deletedMovement.tipo === 'transferencia'
       ? deletedMovement.notas?.match(/\[(?:destino|origen):([0-9a-f-]{36})\]/i)?.[1]
       : undefined;
@@ -1619,8 +1640,8 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     set((state) => ({
       movimientos: state.movimientos.filter((m) => m.id !== id),
       cuentas: state.cuentas.map((account) => refreshedAccounts?.find((item) => item.id === account.id) as Cuenta || account),
-      syncError: balanceError || accountIds.some((accountId) => !refreshedAccounts?.some((account) => account.id === accountId))
-        ? 'El movimiento se eliminó, pero no se pudieron actualizar los saldos visibles. Recarga los datos.'
+      syncError: preserveFailed || balanceError || accountIds.some((accountId) => !refreshedAccounts?.some((account) => account.id === accountId))
+        ? 'El movimiento se eliminó, pero no se pudo confirmar el saldo de la cuenta. Recarga los datos y revísalo.'
         : null,
     }));
     get().calcularResumenes();
@@ -1648,10 +1669,27 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       saldo_fecha: saldoFecha,
       ...(ingresoMensualEstimado === undefined ? {} : { ingreso_mensual_estimado: ingresoMensualEstimado }),
     };
-    const result = await updateRowWithSchemaFallback('cuentas', updates, id, session.user.id);
-    if (result.error || !result.data?.some((row) => row.id === id)) throw new Error('No se pudo guardar el saldo en Supabase. Recarga la cuenta e inténtalo de nuevo.');
+    // The new snapshot replaces the old balance, so imported rows dated after
+    // it are no longer reflected and "Actualizar saldos" must apply them.
+    const posteriores = get().movimientos.filter((movement) => movement.cuenta_id === id
+      && comesFromImport(movement.notas) && !isUnapplied(movement.notas)
+      && movementBalanceDelta(movement) !== 0 && movement.fecha > saldoFecha);
+    const notas = new Map(posteriores.map((movement) => [movement.id, withUnapplied(movement.notas)]));
+    try {
+      await saveNotes([...notas].map(([movementId, nota]) => ({ id: movementId, notas: nota })), session.user.id);
+      const result = await updateRowWithSchemaFallback('cuentas', updates, id, session.user.id);
+      if (result.error || !result.data?.some((row) => row.id === id)) throw new Error('No se pudo guardar el saldo en Supabase. Recarga la cuenta e inténtalo de nuevo.');
+    } catch (error) {
+      try {
+        await saveNotes(posteriores.map((movement) => ({ id: movement.id, notas: movement.notas || '' })), session.user.id);
+      } catch {
+        set({ syncError: 'El cambio de saldo quedó incompleto. Recarga los datos y vuelve a guardar el saldo.' });
+      }
+      throw error;
+    }
 
     set((state) => ({
+      movimientos: state.movimientos.map((movement) => notas.has(movement.id) ? { ...movement, notas: notas.get(movement.id) } : movement),
       cuentas: state.cuentas.map((cuenta) => cuenta.id === id
         ? {
           ...cuenta,

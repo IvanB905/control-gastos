@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { useFinanceStore } from '../../store/useFinanceStore';
 import { countsTowardAvailableBalance, formatCurrency, formatDate } from '../../lib/utils';
-import { importMarker } from '../../lib/bankCsv';
+import { needsBalanceUpdate } from '../../lib/importBalance';
 import { AccountModal } from '../modals/AccountModal';
 import { TransferModal } from '../modals/TransferModal';
 import { UpdateAccountBalanceModal } from '../modals/UpdateAccountBalanceModal';
@@ -57,9 +57,8 @@ export const AccountsView: React.FC = () => {
   const [isReconcilingBalances, setIsReconcilingBalances] = useState(false);
   const [isReconcilingPayments, setIsReconcilingPayments] = useState(false);
   const importedMovementsToApply = movimientos.filter((movimiento) => {
-    if (!importMarker(movimiento.notas) || movimiento.estado !== 'completado') return false;
     const cuenta = cuentas.find((item) => item.id === movimiento.cuenta_id);
-    return Boolean(cuenta?.saldo_fecha && movimiento.fecha > cuenta.saldo_fecha);
+    return needsBalanceUpdate(movimiento, cuenta?.saldo_fecha);
   }).length;
 
   const handleReconcileBalances = async () => {

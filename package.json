@@ -11,7 +11,8 @@
     "cap:add:ios": "cap add ios",
     "cap:sync": "cap sync",
     "cap:android": "cap open android",
-    "cap:ios": "cap open ios"
+    "cap:ios": "cap open ios",
+    "test": "vitest run"
   },
   "dependencies": {
     "@capacitor/android": "^8.0.0",
@@ -41,7 +42,8 @@
     "@vitejs/plugin-react": "^4.3.4",
     "tailwindcss": "^4.0.9",
     "typescript": "~5.7.2",
-    "vite": "^6.1.1"
+    "vite": "^6.1.1",
+    "vitest": "^3.2.7"
   },
   "engines": {
     "node": ">=22.0.0"
