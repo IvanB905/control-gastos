@@ -10,11 +10,13 @@ import {
 import { useFinanceStore } from '../../store/useFinanceStore';
 import { formatCurrency, formatDate } from '../../lib/utils';
 import type { TipoMovimiento } from '../../types';
+import { TransferActionModal, type TransferAction } from '../modals/TransferActionModal';
 
 export const RecentTransactions: React.FC = () => {
   const { movimientos, categorias, cuentas, eliminarMovimiento } = useFinanceStore();
   const [searchTerm, setSearchTerm] = useState('');
   const [filterType, setFilterType] = useState<TipoMovimiento | 'todos'>('todos');
+  const [transferAction, setTransferAction] = useState<TransferAction | null>(null);
   const [actionError, setActionError] = useState('');
 
   const now = new Date();
@@ -177,6 +179,7 @@ export const RecentTransactions: React.FC = () => {
                   <button
                     onClick={() => {
                       setActionError('');
+                      if (isTransfer) { setTransferAction({ movimiento: m, mode: 'eliminar' }); return; }
                       void eliminarMovimiento(m.id).catch((error) => setActionError(error instanceof Error ? error.message : 'No se pudo eliminar el movimiento.'));
                     }}
                     className="p-1.5 text-zinc-300 dark:text-zinc-600 hover:text-red-500 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg transition-colors opacity-0 group-hover:opacity-100 cursor-pointer"
@@ -190,6 +193,7 @@ export const RecentTransactions: React.FC = () => {
           })}
         </div>
       )}
+      {transferAction && <TransferActionModal key={transferAction.movimiento.id} {...transferAction} onClose={() => setTransferAction(null)} />}
     </div>
   );
 };

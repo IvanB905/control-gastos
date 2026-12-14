@@ -229,3 +229,136 @@ describe.each([['con trigger de saldos', true], ['sin trigger de saldos', false]
     expectBalance(50, 'otra');
   });
 });
+
+describe.each([['con trigger de saldos', true], ['sin trigger de saldos', false]])('editar y eliminar transferencias %s', (_name, trigger) => {
+  const extraAccounts = [
+    { id: 'nequi', user_id: 'u', nombre: 'Nequi', tipo: 'billetera_digital', saldo_actual: 50, moneda: 'COP', saldo_fecha: '2026-11-30' },
+    { id: 'tarjeta', user_id: 'u', nombre: 'Visa', tipo: 'tarjeta_credito', saldo_actual: -500, moneda: 'COP', saldo_fecha: '2026-11-30' },
+  ];
+  const start = (movements: any[] = []) => {
+    fake.control.trigger = trigger;
+    seed(movements);
+    fake.db.cuentas.push(...extraAccounts.map((item) => ({ ...item })));
+    useFinanceStore.setState({ cuentas: fake.db.cuentas.map((item) => ({ ...item })) as any });
+  };
+  const only = () => store().movimientos[0];
+  const values = (extra = {}) => ({ origenId: 'banco', destinoId: 'nequi', monto: 100, fecha: '2026-12-05', descripcion: '', ...extra });
+  const transfer = async (fecha = '2026-12-05') => {
+    await store().realizarTransferencia('banco', 'nequi', 100, '', fecha);
+    return only();
+  };
+  const balances = (banco: number, nequi: number, tarjeta = -500) => {
+    expectBalance(banco); expectBalance(nequi, 'nequi'); expectBalance(tarjeta, 'tarjeta');
+  };
+  beforeEach(() => start());
+
+  it('eliminar devuelve el dinero a las dos cuentas, aunque una importación haya movido la fecha del saldo', async () => {
+    const { id } = await transfer();
+    balances(900, 150);
+    await store().importarMovimientos([row('2026-12-10', 'z-1', { monto: 10 })], { actualizarSaldos: true });
+    await store().eliminarMovimiento(id);
+    balances(990, 50);
+    expect(store().movimientos.some((item) => item.id === id)).toBe(false);
+  });
+
+  it('eliminar no toca una cuenta cuyo saldo se fijó después', async () => {
+    const { id } = await transfer();
+    await store().actualizarSaldoCuenta('banco', 700, '2026-12-08');
+    await store().eliminarTransferencia(id);
+    balances(700, 50);
+  });
+
+  it('una transferencia anterior al corte no cambia saldos ni al crearla ni al eliminarla', async () => {
+    const { id } = await transfer('2026-11-15');
+    balances(1000, 50);
+    await store().eliminarTransferencia(id);
+    balances(1000, 50);
+  });
+
+  it('editar monto, cuentas y fecha ajusta cada saldo una sola vez', async () => {
+    const { id } = await transfer();
+    await store().editarTransferencia(id, values({ monto: 250 }));
+    balances(750, 300);
+    await store().editarTransferencia(id, values({ monto: 250, destinoId: 'tarjeta' }));
+    balances(750, 50, -250);
+    expect(only().descripcion).toBe('Transferencia: Banco ➔ Visa');
+    await store().editarTransferencia(id, values({ monto: 250, destinoId: 'tarjeta', fecha: '2026-11-10' }));
+    balances(1000, 50, -500);
+    await store().editarTransferencia(id, values({ fecha: '2026-12-06' }));
+    balances(900, 150);
+    await store().eliminarTransferencia(id);
+    balances(1000, 50);
+  });
+
+  it('puede invertir el sentido de la transferencia', async () => {
+    start([row('2026-12-05', '', { id: 't', tipo: 'transferencia', monto: 20, notas: '[flujo:salida][destino:nequi]' })]);
+    await store().editarTransferencia('t', values({ origenId: 'nequi', destinoId: 'banco', monto: 20 }));
+    balances(1040, 10);
+  });
+
+  it('rechaza un monto que el origen no cubre y datos inválidos sin cambiar nada', async () => {
+    const { id } = await transfer();
+    await expect(store().editarTransferencia(id, values({ monto: 5000 }))).rejects.toThrow('no alcanza');
+    await expect(store().editarTransferencia(id, values({ destinoId: 'banco' }))).rejects.toThrow('diferentes');
+    await expect(store().editarTransferencia(id, values({ monto: 0 }))).rejects.toThrow('mayor que cero');
+    balances(900, 150);
+  });
+
+  it('si falla un saldo, no cambia ni la transferencia ni los saldos', async () => {
+    const { id } = await transfer();
+    fake.control.failAccountUpdates = 1;
+    await expect(store().eliminarTransferencia(id)).rejects.toThrow('fallo de red');
+    fake.control.failAccountUpdates = 1;
+    await expect(store().editarTransferencia(id, values({ monto: 30 }))).rejects.toThrow('fallo de red');
+    balances(900, 150);
+    expect(fake.db.movimientos[0].monto).toBe(100);
+  });
+
+  it('si la transferencia cambió en otra sesión, restaura los saldos', async () => {
+    const { id } = await transfer();
+    fake.db.movimientos[0].monto = 120;
+    await expect(store().eliminarTransferencia(id)).rejects.toThrow('otra sesión');
+    balances(900, 150);
+  });
+
+  it('las antiguas respetan los saldos que indique el usuario', async () => {
+    start([row('2026-11-20', '', { id: 't', tipo: 'transferencia', notas: '[flujo:salida][destino:nequi]' })]);
+    await store().eliminarTransferencia('t', ['origen']);
+    balances(1100, 50);
+  });
+
+  it('un pago de tarjeta programado se edita y elimina sin mover saldos, y pagado se revierte completo', async () => {
+    const scheduled = row('2026-12-18', '', { id: 'p', tipo: 'transferencia', estado: 'pendiente', descripcion: 'Pago Visa', notas: '[calendario-pago-tarjeta][destino:tarjeta]' });
+    start([scheduled, { ...scheduled, id: 'enero', fecha: '2027-01-18' }]);
+    const edited = values({ destinoId: 'nequi', monto: 200, fecha: '2026-12-20', descripcion: 'Pago Visa' });
+    await store().editarTransferencia('p', edited);
+    expect(only()).toMatchObject({ monto: 200, fecha: '2026-12-20', estado: 'pendiente', notas: '[calendario-pago-tarjeta][destino:tarjeta]' });
+    await expect(store().editarTransferencia('p', { ...edited, fecha: '2027-01-05' })).rejects.toThrow('Ya existe');
+    balances(1000, 50);
+    await store().marcarPagoPendiente('p');
+    balances(800, 50, -300);
+    await store().eliminarTransferencia('p');
+    balances(1000, 50);
+    await store().eliminarTransferencia('enero');
+    balances(1000, 50);
+    expect(store().movimientos).toHaveLength(0);
+  });
+
+  it('un recordatorio en USD nunca mueve saldos', async () => {
+    start([row('2026-12-18', '', { id: 'r', cuenta_id: 'tarjeta', tipo: 'transferencia', notas: '[recordatorio-pago-tarjeta-usd][destino:tarjeta]' })]);
+    await store().editarTransferencia('r', values({ monto: 30, descripcion: 'Mínimo' }));
+    expect(only()).toMatchObject({ monto: 30, cuenta_id: 'tarjeta' });
+    await store().eliminarTransferencia('r');
+    balances(1000, 50);
+  });
+
+  it('una importada revierte solo su cuenta y no se edita; una conciliada no se elimina', async () => {
+    await store().importarMovimientos([row('2026-12-05', 'y-1', { tipo: 'transferencia', notas: '[import:y-1] [flujo:salida]' })], { actualizarSaldos: true });
+    balances(900, 50);
+    await expect(store().editarTransferencia(only().id, values())).rejects.toThrow('viene del banco');
+    await store().eliminarMovimiento(only().id);
+    balances(1000, 50);
+    start([row('2026-12-05', '', { id: 'c', tipo: 'transferencia', notas: '[calendario-pago-tarjeta][destino:tarjeta] [flujo:salida] [conciliado-import:x]' })]);
+    await expect(store().eliminarTransferencia('c')).rejects.toThrow('conciliado');
+  });
+});

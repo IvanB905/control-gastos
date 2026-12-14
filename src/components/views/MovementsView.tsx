@@ -15,6 +15,8 @@ import {
 import { useFinanceStore } from '../../store/useFinanceStore';
 import { useAppStore } from '../../store/useAppStore';
 import { formatCurrency, formatDate } from '../../lib/utils';
+import { TransferActionModal, type TransferAction } from '../modals/TransferActionModal';
+import { isEditableTransfer } from '../../lib/transfers';
 import { EditTransactionModal } from '../modals/EditTransactionModal';
 import type { Movimiento, TipoMovimiento, EstadoMovimiento } from '../../types';
 import { ImportMovementsModal } from '../modals/ImportMovementsModal';
@@ -34,6 +36,7 @@ export const MovementsView: React.FC = () => {
 
   // Edit modal state
   const [editingMovement, setEditingMovement] = useState<Movimiento | null>(null);
+  const [transferAction, setTransferAction] = useState<TransferAction | null>(null);
   const [isImportOpen, setImportOpen] = useState(false);
 
   // Apply filters, showing actual/past movements before future projections.
@@ -310,9 +313,9 @@ export const MovementsView: React.FC = () => {
 
                     {/* Action buttons: Edit & Delete */}
                     <div className="flex items-center gap-1">
-                      {!isTransfer && (
+                      {(!isTransfer || isEditableTransfer(m)) && (
                         <button
-                          onClick={() => setEditingMovement(m)}
+                          onClick={() => isTransfer ? setTransferAction({ movimiento: m, mode: 'editar' }) : setEditingMovement(m)}
                           className="flex min-h-10 min-w-10 items-center justify-center p-1.5 text-zinc-400 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 rounded-lg transition-colors cursor-pointer"
                           title="Editar movimiento"
                         >
@@ -323,6 +326,7 @@ export const MovementsView: React.FC = () => {
                       <button
                         onClick={() => {
                           setActionError('');
+                          if (isTransfer) { setTransferAction({ movimiento: m, mode: 'eliminar' }); return; }
                           void eliminarMovimiento(m.id).catch((error) => setActionError(error instanceof Error ? error.message : 'No se pudo eliminar el movimiento.'));
                         }}
                         className="flex min-h-10 min-w-10 items-center justify-center p-1.5 text-zinc-400 hover:text-red-500 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg transition-colors cursor-pointer"
@@ -345,6 +349,7 @@ export const MovementsView: React.FC = () => {
         isOpen={Boolean(editingMovement)}
         onClose={() => setEditingMovement(null)}
       />
+      {transferAction && <TransferActionModal key={transferAction.movimiento.id} {...transferAction} onClose={() => setTransferAction(null)} />}
       <ImportMovementsModal isOpen={isImportOpen} onClose={() => setImportOpen(false)} />
     </div>
   );

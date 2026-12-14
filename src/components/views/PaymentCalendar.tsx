@@ -1,8 +1,10 @@
 import React, { useMemo, useState } from 'react';
-import { AlertTriangle, CalendarDays, CheckCircle2, Clock3, CreditCard, RefreshCw } from 'lucide-react';
+import { AlertTriangle, CalendarDays, CheckCircle2, Clock3, CreditCard, Edit3, RefreshCw, Trash2 } from 'lucide-react';
 import { useFinanceStore } from '../../store/useFinanceStore';
 import { formatCurrency, formatDate, countsTowardAvailableBalance } from '../../lib/utils';
 import type { Movimiento } from '../../types';
+import { TransferActionModal, type TransferAction } from '../modals/TransferActionModal';
+import { transferKind } from '../../lib/transfers';
 import { getOverduePayments, isPlannedSavingsReserve } from '../../lib/financialPlan';
 
 const CARD_PAYMENT_MARKER = '[calendario-pago-tarjeta]';
@@ -35,6 +37,7 @@ export const PaymentCalendar: React.FC<{ month: number; year: number }> = ({ mon
   const [usdAmounts, setUsdAmounts] = useState<Record<string, string>>({});
   const [sources, setSources] = useState<Record<string, string>>({});
   const [dates, setDates] = useState<Record<string, string>>({});
+  const [transferAction, setTransferAction] = useState<TransferAction | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const today = new Date();
@@ -266,7 +269,7 @@ export const PaymentCalendar: React.FC<{ month: number; year: number }> = ({ mon
                 <p className="mt-0.5 text-[11px] text-zinc-500">{formatDate(movement.fecha)} · {cuentas.find((account) => account.id === movement.cuenta_id)?.nombre || 'Cuenta'}</p>
               </div>
             </div>
-            <div className="flex items-center justify-between sm:justify-end gap-3 pl-[52px] sm:pl-0">
+            <div className="flex flex-wrap items-center justify-between sm:justify-end gap-3 pl-[52px] sm:pl-0">
               <span className="text-sm font-semibold text-zinc-800 dark:text-zinc-100">{formatCurrency(movement.monto, movement.moneda)}</span>
               <span className={`inline-flex items-center gap-1 rounded-full px-2 py-1 text-[10px] font-semibold whitespace-nowrap ${status.className}`}><StatusIcon className="w-3 h-3" />{status.label}</span>
               {movement.estado === 'pendiente' && (isUSDReminder
@@ -275,11 +278,16 @@ export const PaymentCalendar: React.FC<{ month: number; year: number }> = ({ mon
                   {overdueIds.has(movement.id) && <button type="button" onClick={() => void handleAlreadyDebited(movement)} disabled={busyId === movement.id} className="rounded-lg border border-zinc-200 dark:border-zinc-700 px-2.5 py-1.5 text-[10px] font-semibold text-zinc-700 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800 disabled:opacity-50">Ya descontado</button>}
                   <button type="button" onClick={() => void handleMarkPaid(movement)} disabled={busyId === movement.id} className="rounded-lg border border-emerald-200 dark:border-emerald-900 px-2.5 py-1.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 disabled:opacity-50">{busyId === movement.id ? 'Guardando…' : 'Marcar pagado'}</button>
                 </span>)}
+              {movement.tipo === 'transferencia' && transferKind(movement) !== 'conciliada' && <span className="flex shrink-0">
+                <button type="button" onClick={() => setTransferAction({ movimiento: movement, mode: 'editar' })} disabled={busyId === movement.id} aria-label="Editar pago programado" title="Editar" className="rounded-lg p-2 text-zinc-400 hover:bg-indigo-50 hover:text-indigo-600 dark:hover:bg-indigo-950/40 disabled:opacity-50"><Edit3 className="h-4 w-4" /></button>
+                <button type="button" onClick={() => setTransferAction({ movimiento: movement, mode: 'eliminar' })} disabled={busyId === movement.id} aria-label="Eliminar pago programado" title="Eliminar" className="rounded-lg p-2 text-zinc-400 hover:bg-red-50 hover:text-red-500 dark:hover:bg-red-950/40 disabled:opacity-50"><Trash2 className="h-4 w-4" /></button>
+              </span>}
             </div>
           </article>;
         })}
       </div>}
       <p className="text-[10px] leading-4 text-zinc-400">Al confirmar un gasto pendiente se actualiza el saldo de su cuenta. El pago de tarjeta se guarda como transferencia para no duplicarlo como gasto.</p>
+      {transferAction && <TransferActionModal key={transferAction.movimiento.id} {...transferAction} onClose={() => setTransferAction(null)} />}
     </section>
   );
 };
