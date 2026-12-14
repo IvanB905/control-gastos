@@ -16,6 +16,8 @@ export interface ImportRow {
 export interface ParsedImport {
   rows: ImportRow[];
   errors: string[];
+  /** Rows left out on purpose, as opposed to rows that could not be read. */
+  notices?: string[];
 }
 
 const REQUIRED_HEADERS = [

@@ -4,6 +4,7 @@ import { useFinanceStore } from '../../store/useFinanceStore';
 import { useAppStore } from '../../store/useAppStore';
 import { importMarker, type ImportRow } from '../../lib/bankCsv';
 import { parseBankFile } from '../../lib/bankStatement';
+import { findLikelyDuplicates } from '../../lib/duplicateMovements';
 import type { Cuenta, Movimiento, TipoMoneda } from '../../types';
 
 interface ImportMovementsModalProps {
@@ -58,6 +59,8 @@ export const ImportMovementsModal: React.FC<ImportMovementsModalProps> = ({ isOp
   const [rows, setRows] = useState<ImportRow[]>([]);
   const [fileName, setFileName] = useState('');
   const [errors, setErrors] = useState<string[]>([]);
+  const [notices, setNotices] = useState<string[]>([]);
+  const [includeDuplicates, setIncludeDuplicates] = useState(false);
   const [accountMap, setAccountMap] = useState<Record<string, string>>({});
   const [isSaving, setIsSaving] = useState(false);
   const [saveError, setSaveError] = useState('');
@@ -79,7 +82,17 @@ export const ImportMovementsModal: React.FC<ImportMovementsModalProps> = ({ isOp
     return rows.filter((row) => markers.has(row.fingerprint));
   }, [movimientos, rows]);
 
-  const readyRows = rows.filter((row) => !rowsAlreadyImported.includes(row));
+  const likelyDuplicates = useMemo(() => {
+    const matched = new Set(rowsAlreadyImported.map((row) => row.fingerprint));
+    return findLikelyDuplicates(
+      rows.filter((row) => !matched.has(row.fingerprint)),
+      (row) => accountMap[`${row.sourceAccount}|${row.moneda}`],
+      movimientos.filter((movement) => !matched.has(importMarker(movement.notas) || '')),
+      cuentas,
+    );
+  }, [accountMap, cuentas, movimientos, rows, rowsAlreadyImported]);
+
+  const readyRows = rows.filter((row) => !rowsAlreadyImported.includes(row) && (includeDuplicates || !likelyDuplicates.has(row)));
   const hasAccountMappings = groups.every((group) => {
     const account = cuentas.find((item) => item.id === accountMap[group.key]);
     return account?.moneda === group.moneda;
@@ -97,6 +110,8 @@ export const ImportMovementsModal: React.FC<ImportMovementsModalProps> = ({ isOp
     setSaveError('');
     setSavedCount(null);
     setReconciliationNotice('');
+    setNotices([]);
+    setIncludeDuplicates(false);
     if (!file) return;
     if (file.size > 10 * 1024 * 1024) {
       setRows([]);
@@ -109,6 +124,7 @@ export const ImportMovementsModal: React.FC<ImportMovementsModalProps> = ({ isOp
       setFileName(file.name);
       setRows(parsed.rows);
       setErrors(parsed.errors);
+      setNotices(parsed.notices || []);
       setAccountMap(Object.fromEntries(
         [...new Map(parsed.rows.map((row) => [`${row.sourceAccount}|${row.moneda}`, {
           key: `${row.sourceAccount}|${row.moneda}`,
@@ -154,6 +170,7 @@ export const ImportMovementsModal: React.FC<ImportMovementsModalProps> = ({ isOp
       const existingMarkers = new Set(movimientos.map((movement) => importMarker(movement.notas)).filter(Boolean));
       const cardPayments = rows.filter((row) => {
         if (row.tipo !== 'transferencia' || /mastercard/i.test(row.sourceAccount)) return false;
+        if (likelyDuplicates.has(row) && !includeDuplicates) return false;
         const description = row.descripcion.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLocaleLowerCase('es-CO');
         // Only create the second leg when both sides share a currency. A COP
         // debit labelled DOLAR is an FX payment; do not credit the COP card.
@@ -218,6 +235,10 @@ export const ImportMovementsModal: React.FC<ImportMovementsModalProps> = ({ isOp
             </div>
           )}
 
+          {notices.map((notice) => (
+            <p key={notice} className="rounded-lg bg-zinc-100 px-3 py-2 text-xs text-zinc-700 dark:bg-zinc-800/70 dark:text-zinc-300">{notice}</p>
+          ))}
+
           {rows.length > 0 && (
             <>
               <div className="grid grid-cols-3 gap-2">
@@ -233,6 +254,16 @@ export const ImportMovementsModal: React.FC<ImportMovementsModalProps> = ({ isOp
                 <p className="rounded-lg bg-blue-50 px-3 py-2 text-xs text-blue-800 dark:bg-blue-950/40 dark:text-blue-200">
                   {rowsAlreadyImported.length} movimiento(s) ya estaban importados y se omitirán.
                 </p>
+              )}
+
+              {savedCount === null && likelyDuplicates.size > 0 && (
+                <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
+                  <p>{likelyDuplicates.size} movimiento(s) parecen estar ya registrados en la misma cuenta, con el mismo monto y una fecha igual o cercana{includeDuplicates ? '.' : ', y se omitirán.'}</p>
+                  <label className="mt-2 flex items-center gap-2 font-semibold">
+                    <input type="checkbox" checked={includeDuplicates} onChange={(event) => setIncludeDuplicates(event.target.checked)} className="accent-emerald-600" />
+                    Importarlos de todos modos
+                  </label>
+                </div>
               )}
 
               <section className="space-y-3">
@@ -266,14 +297,14 @@ export const ImportMovementsModal: React.FC<ImportMovementsModalProps> = ({ isOp
                   <span>Fecha</span><span>Descripción</span><span className="text-right">Monto</span>
                 </div>
                 <div className="max-h-56 divide-y divide-zinc-100 overflow-y-auto dark:divide-zinc-800">
-                  {rows.slice(0, 30).map((row) => (
+                  {(savedCount === null ? readyRows : rows).slice(0, 30).map((row) => (
                     <div key={row.fingerprint} className="grid grid-cols-[90px_1fr_auto] items-center gap-3 px-3 py-2 text-xs">
                       <span className="text-zinc-500">{row.fecha}</span>
                       <span className="min-w-0 truncate text-zinc-800 dark:text-zinc-200" title={row.descripcion}>{row.descripcion}<small className="ml-2 text-zinc-400">{row.tipo} · {row.categoriaSugerida}</small></span>
                       <span className="whitespace-nowrap text-right font-semibold text-zinc-900 dark:text-white">{row.tipo === 'ingreso' ? '+' : row.tipo === 'gasto' ? '−' : '↔'}{formatAmount(row.monto, row.moneda)}</span>
                     </div>
                   ))}
-                  {rows.length > 30 && <p className="px-3 py-2 text-center text-xs text-zinc-400">Vista previa de 30 de {rows.length} movimientos</p>}
+                  {(savedCount === null ? readyRows : rows).length > 30 && <p className="px-3 py-2 text-center text-xs text-zinc-400">Vista previa de 30 de {(savedCount === null ? readyRows : rows).length} movimientos</p>}
                 </div>
               </div>
 
